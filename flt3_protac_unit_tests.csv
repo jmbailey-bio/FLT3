@@ -1,0 +1,13 @@
+Test_ID,Description,Passed,Detail
+T1_Sanitization,"All 12 compounds parse, sanitize, and produce canonical SMILES/InChIKey",True,n=12
+T2_Zero_Unassigned_Stereo,Zero unassigned chiral centers across all 12 compounds,True,unassigned_total=0
+T3_Authentic_C4_S_Lenalidomide,All CRBN PROTACs carry authentic C4-(S)-lenalidomide (CH2-adjacent),True,n_crbn=4
+T4_Authentic_VH032_Stereo,"All VHL PROTACs carry authentic Hyp(2S,4R)/tLeu(S) VH032",True,n_vhl=3
+T5_PAINS_and_Electrophile,Zero de novo PAINS on FLT3-P1..P6 (P1-P3 inherit only FDA-approved gilteritinib anil_di_alk_A) & Michael_acceptor_1 ablated in FLT3-P5,True,"non_gilt_pains=0, gilt_inherited_only=True, ff_michael=True, p5_michael=False"
+T6_Basic_Amine_Neutralization,Exit-vector N-acylation reduces protonatable basic N in FLT3-P1/P4/P6 vs parents,True,"Gilt=2, P1=1, P4=0, P6=0"
+T7_NC1_Reject_C5_Lenalidomide,Negative control: C5-lenalidomide regioisomer MUST be rejected,True,Missing C4-substituted isoindolinone (CH2-adjacent) motif
+T8_NC2_Reject_C7_Lenalidomide,Negative control: C7-lenalidomide regioisomer (carbonyl-adjacent) MUST be rejected,True,Missing C4-substituted isoindolinone (CH2-adjacent) motif
+T9_NC3_Reject_R_Epimer_Len,Negative control: inactive (R)-glutarimide lenalidomide epimer MUST be rejected,True,"Glutarimide stereocenter is R, expected (S)"
+T10_NC4_Reject_cisHyp_VHL,"Negative control: inactive cis-Hyp(2S,4S) VHL diastereomer MUST be rejected",True,"VH032 stereocenters are tLeu(S)/Hyp4(S)/Hyp2(S), expected (S, R, S)"
+T11_NC5_Reject_Unassigned_Stereo,Negative control: racemic unassigned stereocenter MUST be flagged,True,"chiral=[(4, '?')]"
+T12_NC6_Reject_Invalid_Valence,Negative control: pentavalent carbon SMILES MUST return None,True,mol=None

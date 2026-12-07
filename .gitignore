@@ -1,0 +1,7 @@
+.cache/
+PI_Outreach_Email_Draft.md
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+*.tmp

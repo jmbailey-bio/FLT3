@@ -1,0 +1,11 @@
+Library,sgRNA,GenomeAlignment,Chromosome,GRCh38_Pos,Cut_Strand,Canonical_Exon_ENST00000241453,Protein_Domain,UsedByChronos,Targets_ITD_Exon14_15
+Avana,AGATACATCCACTTCCACAG,chr13_28061993_+,chr13,28061993,+,3,Extracellular_Ig_Domain,True,False
+Avana,GAGACAGGAAATGTTCCCTG,chr13_28061939_+,chr13,28061939,+,3,Extracellular_Ig_Domain,True,False
+Avana,GCTCTCAGATATGCAGACCA,chr13_28052611_+,chr13,28052611,+,5,Extracellular_Ig_Domain,True,False
+Avana,TCAAGTGCTCGCAGAAGCAT,chr13_28036019_-,chr13,28036019,-,11,Extracellular_Ig_Domain,True,False
+KY,AGCGTTCCAGAGCCGATCG,chr13_28052581_-,chr13,28052581,-,5,Extracellular_Ig_Domain,True,False
+KY,CAGCCTGCATTACCTACGA,chr13_28049386_+,chr13,28049386,+,8,Extracellular_Ig_Domain,True,False
+KY,GGGTCTCAACGCACACCCG,chr13_28062043_+,chr13,28062043,+,3,Extracellular_Ig_Domain,True,False
+KY,GGGTCTTGATAACGGATAC,chr13_28048279_-,chr13,28048279,-,9,Extracellular_Ig_Domain,True,False
+Humagne,GAGTACTGCTCGACACCCACTGT,chr13_28035608_+,chr13,28035608,+,12,Extracellular_Ig_Domain,True,False
+Humagne,TAATTCCCAGGTGAGCCCGAATC,chr13_28049673_+,chr13,28049673,+,7,Extracellular_Ig_Domain,True,False

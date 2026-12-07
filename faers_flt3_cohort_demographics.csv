@@ -1,0 +1,10 @@
+Drug,Stratum,N_Cases,Median_Age_Yr,IQR_Age_Yr,Age_Reported_N,Male_Pct,Death_N,Death_Pct,Hospitalization_N,Hospitalization_Pct,Life_Threatening_N,Life_Threatening_Pct
+gilteritinib,Global_PS,3149,67.0,50.0-77.0,2661,52.1,844,26.8,1085,34.5,160,5.1
+gilteritinib,AML_Only_PS,2540,67.0,50.0-77.0,2246,52.2,689,27.1,962,37.9,146,5.7
+quizartinib,Global_PS,548,59.0,50.0-68.0,262,46.2,78,14.2,177,32.3,11,2.0
+quizartinib,AML_Only_PS,427,60.0,49.0-69.0,196,45.5,65,15.2,151,35.4,9,2.1
+midostaurin,Global_PS,1304,60.0,46.0-69.0,797,51.5,353,27.1,420,32.2,112,8.6
+midostaurin,AML_Only_PS,677,57.0,45.0-67.0,505,50.3,153,22.6,276,40.8,79,11.7
+midostaurin,Systemic_Mastocytosis_PS,152,67.0,58.2-74.0,86,59.6,55,36.2,48,31.6,4,2.6
+sorafenib,Global_PS,2667,64.0,54.0-71.0,2137,68.3,520,19.5,803,30.1,65,2.4
+sorafenib,AML_Only_PS,181,40.0,17.2-60.8,130,45.0,37,20.4,39,21.5,5,2.8
