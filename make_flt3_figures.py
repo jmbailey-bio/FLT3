@@ -437,11 +437,11 @@ def make_fig3_faers() -> None:
     ax3.text(2023.58, 192, "VANFLYTA FDA\nApproval + REMS\n(Jul 2023)", fontsize=6.0, color=PAL["crimson"], fontweight="bold", bbox=WHITE_PILL, zorder=5)
     ax3.set_xticks(range(2020, 2027))
     ax3.set_xticklabels(["2020", "2021", "2022", "2023", "2024", "2025", "2026\n(Q1–Q3)"], fontsize=6.0)
-    ax3.set_ylim(-20, 585)
+    ax3.set_ylim(-20, 680)
     ax3.set_ylabel("Annual AML PS Reports")
     ax3.set_xlabel("FDA Receipt Year (2020Q1–2026Q3)")
     ax3.set_title("C. Reporting Trajectories & Weber Audit")
-    ax3.legend(loc="upper right", ncol=1, frameon=True, framealpha=0.95, fontsize=5.95, borderpad=0.30, handletextpad=0.35)
+    ax3.legend(loc="upper left", ncol=2, frameon=True, framealpha=0.95, fontsize=5.85, borderpad=0.28, handletextpad=0.30, columnspacing=0.8)
 
     # Panel D: Midostaurin Stratification (AML-Restricted vs Strict Systemic Mastocytosis)
     ax4 = fig.add_subplot(gs[1, 1])
@@ -658,19 +658,32 @@ def draw_mol_png(
     uniform fixedBondLength & fixedFontSize (>= 6.3 pt in PDF at 300 DPI), highlightAtoms ONLY
     (no bond color override, zero pixel doubling), and dark WCAG-AA heteroatom palette.
     """
-    rdDepictor.SetPreferCoordGen(True)
-    mol = Chem.MolFromSmiles(smiles)
-    rdDepictor.Compute2DCoords(mol)
-    conf = mol.GetConformer()
-    pts = np.array([[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y] for i in range(mol.GetNumAtoms())])
-    pts_c = pts - pts.mean(axis=0)
-    eigvals, eigvecs = np.linalg.eigh(np.cov(pts_c.T))
-    principal = eigvecs[:, np.argmax(eigvals)]
-    angle = -np.arctan2(principal[1], principal[0])
-    ca, sa = np.cos(angle), np.sin(angle)
-    for i in range(mol.GetNumAtoms()):
-        x, y = pts_c[i]
-        conf.SetAtomPosition(i, (float(x * ca - y * sa), float(x * sa + y * ca), 0.0))
+    # Choose widest clean horizontal 2D depiction (comparing CoordGen vs RDKit native, then PCA-aligning)
+    best_mol = None
+    best_ar = -1.0
+    for use_cg in (True, False):
+        rdDepictor.SetPreferCoordGen(use_cg)
+        m_try = Chem.MolFromSmiles(smiles)
+        rdDepictor.Compute2DCoords(m_try)
+        c_try = m_try.GetConformer()
+        pts = np.array([[c_try.GetAtomPosition(i).x, c_try.GetAtomPosition(i).y] for i in range(m_try.GetNumAtoms())])
+        pts_c = pts - pts.mean(axis=0)
+        eigvals, eigvecs = np.linalg.eigh(np.cov(pts_c.T))
+        principal = eigvecs[:, np.argmax(eigvals)]
+        angle = -np.arctan2(principal[1], principal[0])
+        ca, sa = np.cos(angle), np.sin(angle)
+        rot = np.column_stack([pts_c[:, 0] * ca - pts_c[:, 1] * sa, pts_c[:, 0] * sa + pts_c[:, 1] * ca])
+        span_x = float(rot[:, 0].max() - rot[:, 0].min())
+        span_y = max(1e-3, float(rot[:, 1].max() - rot[:, 1].min()))
+        ar = span_x / span_y
+        for i in range(m_try.GetNumAtoms()):
+            c_try.SetAtomPosition(i, (float(rot[i, 0]), float(rot[i, 1]), 0.0))
+        if best_mol is None or ar > best_ar:
+            best_mol = m_try
+            best_ar = ar
+        if use_cg and ar >= 2.85:
+            break
+    mol = best_mol
 
     # Single-pass highlightAtoms ONLY (highlightBonds=[] -> ZERO bond color override!)
     hl_atoms: list[int] = []
@@ -726,22 +739,22 @@ def draw_mol_png(
 def make_fig5_rdkit_protacs() -> None:
     df = pd.read_csv(BASE_DIR / "flt3_protac_candidates.csv").set_index("ID")
 
-    # Exact 7.44 in x 8.20 in canvas at 300 DPI -> 2232 x 2460 px (scale = 1.00 in PDF!)
-    fig = plt.figure(figsize=(PDF_WIDTH_IN, 8.20))
+    # Exact 7.44 in x 8.40 in canvas at 300 DPI -> 2232 x 2520 px (scale = 1.00 in PDF!)
+    fig = plt.figure(figsize=(PDF_WIDTH_IN, 8.40))
     gs_outer = gridspec.GridSpec(
         2, 1,
-        height_ratios=[0.74, 1.44],
+        height_ratios=[0.74, 1.48],
         hspace=0.22,
-        top=0.915, bottom=0.045, left=0.015, right=0.985,
+        top=0.915, bottom=0.045, left=0.012, right=0.988,
     )
 
     # Panel A: 4 Clinical Monovalent Reference Inhibitors (2x2 horizontal grid)
-    gs_top = gridspec.GridSpecFromSubplotSpec(2, 2, subplot_spec=gs_outer[0], hspace=0.56, wspace=0.04)
+    gs_top = gridspec.GridSpecFromSubplotSpec(2, 2, subplot_spec=gs_outer[0], hspace=0.56, wspace=0.03)
     refs = ["REF-Gilt", "REF-Quiz", "REF-FF10101", "REF-Creno"]
     for idx, cid in enumerate(refs):
         r = df.loc[cid]
         ax = fig.add_subplot(gs_top[idx // 2, idx % 2])
-        img = draw_mol_png(r["Canonical_SMILES"], width=1056, height=285, bond_px=28.0, font_px=28, highlight_mode="BASIC_N")
+        img = draw_mol_png(r["Canonical_SMILES"], width=1068, height=285, bond_px=30.0, font_px=32, highlight_mode="BASIC_N")
         ax.imshow(img)
         ax.axis("off")
         tier_col = PAL["crimson"] if r["hERG_QTc_Risk_Tier"] == "High" else PAL["amber"]
@@ -753,7 +766,7 @@ def make_fig5_rdkit_protacs() -> None:
         )
 
     # Panel B: 6 Crystal-Anchored FLT3 PROTAC Hypotheses (3x2 horizontal grid)
-    gs_bot = gridspec.GridSpecFromSubplotSpec(3, 2, subplot_spec=gs_outer[1], hspace=0.40, wspace=0.04)
+    gs_bot = gridspec.GridSpecFromSubplotSpec(3, 2, subplot_spec=gs_outer[1], hspace=0.40, wspace=0.03)
     cands = ["FLT3-P1", "FLT3-P2", "FLT3-P3", "FLT3-P4", "FLT3-P5", "FLT3-P6"]
     short_names = {
         "FLT3-P1": "FLT3-P1: Gilt-PEG2-C4-(S)-Len (CRBN)",
@@ -767,7 +780,7 @@ def make_fig5_rdkit_protacs() -> None:
         r = df.loc[cid]
         ax = fig.add_subplot(gs_bot[idx // 2, idx % 2])
         hl_m = "CRBN" if r["E3_Ligase"] == "CRBN" else "VHL"
-        img = draw_mol_png(r["Canonical_SMILES"], width=1056, height=385, bond_px=28.0, font_px=28, highlight_mode=hl_m)
+        img = draw_mol_png(r["Canonical_SMILES"], width=1068, height=385, bond_px=30.0, font_px=32, highlight_mode=hl_m)
         ax.imshow(img)
         ax.axis("off")
         tier = str(r["hERG_QTc_Risk_Tier"])
