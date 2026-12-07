@@ -37,9 +37,9 @@ PDB_DIR.mkdir(parents=True, exist_ok=True)
 # Complete 11-structure experimental RCSB PDB atlas for human FLT3 (UniProt P36888)
 PDB_ATLAS: list[dict[str, Any]] = [
     {"pdb": "1RJB", "domain": "JM-Kinase", "lig": None, "lig_name": "Apo (autoinhibited JM-KD)", "pmid": "14759363", "mode": "Apo_DFG-out_JM"},
-    {"pdb": "6JQR", "domain": "Kinase", "lig": "C6F", "lig_name": "Gilteritinib (Type I)", "pmid": "31692922", "mode": "Type_I_DFG-in"},
+    {"pdb": "6JQR", "domain": "Kinase", "lig": "C6F", "lig_name": "Gilteritinib (Type I)", "pmid": "31692922", "mode": "Type_I_ATP_Competitive"},
     {"pdb": "5X02", "domain": "Kinase", "lig": "F6M", "lig_name": "FF-10101 (Covalent C695)", "pmid": "29187377", "mode": "Covalent_Type_I"},
-    {"pdb": "6IL3", "domain": "Kinase", "lig": "A9R", "lig_name": "Imidazopyridine A9R (Type I)", "pmid": "", "mode": "Type_I_DFG-in"},
+    {"pdb": "6IL3", "domain": "Kinase", "lig": "A9R", "lig_name": "Imidazopyridine A9R (Type I)", "pmid": "", "mode": "Type_I_ATP_Competitive"},
     {"pdb": "8XB1", "domain": "Kinase", "lig": "ZX3", "lig_name": "Pyrazinamide Macrocycle ZX3", "pmid": "38751627", "mode": "Macrocycle_Type_I"},
     {"pdb": "4RT7", "domain": "Kinase", "lig": "P30", "lig_name": "Quizartinib / AC220 (Type II)", "pmid": "25847190", "mode": "Type_II_DFG-out"},
     {"pdb": "4XUF", "domain": "Kinase", "lig": "P30", "lig_name": "Quizartinib / AC220 (Type II, P212121)", "pmid": "25837374", "mode": "Type_II_DFG-out"},
@@ -161,27 +161,67 @@ def elem_radius(atom: gemmi.Atom) -> float:
     return BONDI_RADII.get(el, 1.70)
 
 
-def extract_primary_chain_and_ligand(st: gemmi.Structure, lig_ccd: str | None) -> tuple[gemmi.Chain, gemmi.Residue | None, list[dict[str, Any]]]:
-    """Select the primary FLT3 polymer chain (containing kinase domain) and its bound ligand."""
+def get_assembly_primary_chain_name(st: gemmi.Structure, assembly_name: str = "1") -> tuple[str, str]:
+    """Identify the deposited polymer chain belonging to the requested biological assembly
+    (e.g. Assembly 1 = Chain A in 4XUF; Assembly 2 = Chain B in 4XUF) and its oligomeric state.
+    """
     model = st[0]
-    best_chain = None
-    best_nres = -1
-    for ch in model:
-        poly = ch.get_polymer()
-        if len(poly) > best_nres:
-            best_nres = len(poly)
-            best_chain = ch
+    asm_obj = next((a for a in st.assemblies if a.name == assembly_name), None)
+    if asm_obj is not None:
+        subchain_set: set[str] = set()
+        chain_set: set[str] = set()
+        for g in asm_obj.generators:
+            subchain_set.update(g.subchains)
+            chain_set.update(g.chains)
+        for ch in model:
+            poly = ch.get_polymer()
+            if len(poly) == 0:
+                continue
+            ch_subs = {r.subchain for r in poly}
+            if (ch.name in chain_set) or bool(ch_subs & subchain_set):
+                oligo = asm_obj.oligomeric_details or ("dimeric" if any(len(g.operators) > 1 for g in asm_obj.generators) else "monomeric")
+                return ch.name, oligo
+    # Fallback to longest polymer chain
+    best = max((ch for ch in model if len(ch.get_polymer()) > 0), key=lambda c: len(c.get_polymer()))
+    return best.name, "monomeric"
+
+
+def extract_chain_and_ligand(
+    st: gemmi.Structure,
+    lig_ccd: str | None,
+    chain_name: str | None = None,
+) -> tuple[gemmi.Chain, gemmi.Residue | None, list[dict[str, Any]]]:
+    """Select the requested polymer chain (defaulting to deposited Biological Assembly 1)
+    and its bound ligand, strictly retaining resolved heavy atoms with occupancy > 0.0.
+    """
+    model = st[0]
+    if chain_name is None:
+        chain_name, _ = get_assembly_primary_chain_name(st, "1")
+    best_chain = model[chain_name]
     assert best_chain is not None
 
-    # Find ligand residue closest to the primary polymer chain
+    # Find ligand residue closest to the selected polymer chain
     lig_res = None
     if lig_ccd:
-        poly_pts = np.array([[a.pos.x, a.pos.y, a.pos.z] for r in best_chain.get_polymer() for a in r if not a.is_hydrogen()])
+        poly_pts = np.array(
+            [
+                [a.pos.x, a.pos.y, a.pos.z]
+                for r in best_chain.get_polymer()
+                for a in r
+                if (not a.is_hydrogen()) and a.occ > 0.0 and a.altloc in ("\0", " ", "A")
+            ]
+        )
         best_dist = 1e9
         for ch in model:
             for r in ch:
                 if r.name.strip().upper() == lig_ccd:
-                    lpts = np.array([[a.pos.x, a.pos.y, a.pos.z] for a in r if not a.is_hydrogen()])
+                    lpts = np.array(
+                        [
+                            [a.pos.x, a.pos.y, a.pos.z]
+                            for a in r
+                            if (not a.is_hydrogen()) and a.occ > 0.0 and a.altloc in ("\0", " ", "A")
+                        ]
+                    )
                     if len(lpts) == 0:
                         continue
                     d = float(np.min(np.linalg.norm(poly_pts[:, None, :] - lpts[None, :, :], axis=2)))
@@ -189,12 +229,12 @@ def extract_primary_chain_and_ligand(st: gemmi.Structure, lig_ccd: str | None) -
                         best_dist = d
                         lig_res = r
 
-    # Collect monomer (Bio Assembly 1 = primary chain polymer + bound ligand if present) heavy atoms
+    # Collect isolated chain polymer + bound ligand heavy atoms (strictly occ > 0.0)
     atoms_info: list[dict[str, Any]] = []
     for res in best_chain.get_polymer():
         resseq = res.seqid.num
         for atom in res:
-            if atom.is_hydrogen():
+            if atom.is_hydrogen() or atom.occ <= 0.0:
                 continue
             if atom.altloc not in ("\0", " ", "A"):
                 continue
@@ -206,6 +246,7 @@ def extract_primary_chain_and_ligand(st: gemmi.Structure, lig_ccd: str | None) -
                     "resseq": int(resseq),
                     "atom_name": atom.name.strip(),
                     "element": atom.element.name.upper(),
+                    "occ": float(atom.occ),
                     "is_backbone": atom.name.strip() in {"N", "CA", "C", "O", "OXT"},
                     "coord": np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=np.float64),
                     "radius": elem_radius(atom),
@@ -213,7 +254,7 @@ def extract_primary_chain_and_ligand(st: gemmi.Structure, lig_ccd: str | None) -
             )
     if lig_res is not None:
         for atom in lig_res:
-            if atom.is_hydrogen():
+            if atom.is_hydrogen() or atom.occ <= 0.0:
                 continue
             if atom.altloc not in ("\0", " ", "A"):
                 continue
@@ -225,12 +266,48 @@ def extract_primary_chain_and_ligand(st: gemmi.Structure, lig_ccd: str | None) -
                     "resseq": int(lig_res.seqid.num),
                     "atom_name": atom.name.strip(),
                     "element": atom.element.name.upper(),
+                    "occ": float(atom.occ),
                     "is_backbone": False,
                     "coord": np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=np.float64),
                     "radius": elem_radius(atom),
                 }
             )
     return best_chain, lig_res, atoms_info
+
+
+def build_deposited_assembly_env(
+    st: gemmi.Structure,
+    assembly_name: str,
+    monomer_coords: np.ndarray,
+    monomer_radii: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Construct exact deposited Biological Assembly coordinates via gemmi.make_assembly
+    (e.g., capturing the dimeric Assembly 1 partner in 4RT7)."""
+    asm_obj = next((a for a in st.assemblies if a.name == assembly_name), None)
+    if asm_obj is None:
+        return monomer_coords.copy(), monomer_radii.copy()
+    asm_model = gemmi.make_assembly(asm_obj, st[0], gemmi.HowToNameCopiedChain.AddNumber)
+    extra_c = []
+    extra_r = []
+    for ch in asm_model:
+        for res in ch:
+            if res.name.strip().upper() in SOLVENT_EXCL:
+                continue
+            for atom in res:
+                if atom.is_hydrogen() or atom.occ <= 0.0 or atom.altloc not in ("\0", " ", "A"):
+                    continue
+                c = np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=np.float64)
+                # Keep non-identical atoms from assembly partners
+                d2 = np.min(np.sum((monomer_coords - c) ** 2, axis=1))
+                if d2 > 0.01:
+                    extra_c.append(c)
+                    extra_r.append(elem_radius(atom))
+    if extra_c:
+        return (
+            np.vstack([monomer_coords, np.array(extra_c, dtype=np.float64)]),
+            np.concatenate([monomer_radii, np.array(extra_r, dtype=np.float64)]),
+        )
+    return monomer_coords.copy(), monomer_radii.copy()
 
 
 def build_crystal_lattice_environment(
@@ -256,7 +333,7 @@ def build_crystal_lattice_environment(
             if res.name.strip().upper() in SOLVENT_EXCL:
                 continue
             for atom in res:
-                if atom.is_hydrogen() or atom.altloc not in ("\0", " ", "A"):
+                if atom.is_hydrogen() or atom.occ <= 0.0 or atom.altloc not in ("\0", " ", "A"):
                     continue
                 asu_coords.append([atom.pos.x, atom.pos.y, atom.pos.z])
                 asu_radii.append(elem_radius(atom))
@@ -381,6 +458,8 @@ def main() -> None:
             summary_rows.append(
                 {
                     "PDB_ID": pdb_id,
+                    "Assembly_Chain": "Asm1",
+                    "Deposited_Assembly_State": "oligomeric_ecd",
                     "Domain": entry["domain"],
                     "Ligand_CCD": "",
                     "Ligand_Name": entry["lig_name"],
@@ -407,202 +486,252 @@ def main() -> None:
                     "A_Loop_D835_Resolved": False,
                     "Crystal_Contact_Mates": np.nan,
                     "Lig_Total_SASA_Bio1_A2": np.nan,
+                    "Lig_Total_SASA_DepositedAsm_A2": np.nan,
                     "Lig_Total_SASA_Crystal_A2": np.nan,
                     "Lig_Lattice_DeltaSASA_A2": np.nan,
                     "Top_Exit_Atom": "",
                     "Top_Exit_Atom_SASA_Bio1_A2": np.nan,
                     "Top_Exit_Atom_SASA_Crystal_A2": np.nan,
-                    "Exposed_Surface_Lysines_ge40_within30A": np.nan,
+                    "Exposed_Surface_Lysines_ResolvedNZ_ge40_within30A": np.nan,
+                    "Exposed_Surface_Lysines_PartialSC_NoNZ_ge40_within30A": np.nan,
+                    "K644_SC_SASA_Bio1_A2": np.nan,
                     "CCD_Canonical_SMILES": "",
                 }
             )
             continue
 
-        # Full atomic-coordinate & crystal-lattice SASA analysis on all 7 kinase-domain structures
-        best_chain, lig_res, atoms_info = extract_primary_chain_and_ligand(st, entry["lig"])
-        mono_coords = np.array([a["coord"] for a in atoms_info], dtype=np.float64)
-        mono_radii = np.array([a["radius"] for a in atoms_info], dtype=np.float64)
+        # Run Biological Assembly 1 primary chain for every kinase crystal; for 4XUF also run
+        # deposited Assembly 2 (Chain B) as an explicit sensitivity audit row!
+        asm1_ch, asm1_state = get_assembly_primary_chain_name(st, "1")
+        runs_for_pdb = [(pdb_id, "1", asm1_ch, asm1_state, False)]
+        if pdb_id == "4XUF":
+            asm2_ch, asm2_state = get_assembly_primary_chain_name(st, "2")
+            runs_for_pdb.append(("4XUF_Asm2_ChB", "2", asm2_ch, asm2_state, True))
 
-        # Build true crystal-lattice symmetry-mate environment via gemmi
-        crys_coords, crys_radii, n_mates = build_crystal_lattice_environment(st, mono_coords, mono_radii, cutoff=8.5)
+        for row_pdb_id, asm_num, ch_name, asm_state, is_sens in runs_for_pdb:
+            best_chain, lig_res, atoms_info = extract_chain_and_ligand(st, entry["lig"], chain_name=ch_name)
+            mono_coords = np.array([a["coord"] for a in atoms_info], dtype=np.float64)
+            mono_radii = np.array([a["radius"] for a in atoms_info], dtype=np.float64)
 
-        # Compute Bio Assembly 1 SASA & Crystal-Lattice SASA on ALL monomer heavy atoms
-        self_idx = np.arange(len(mono_coords))
-        sasa_bio1 = compute_shrake_rupley_sasa(mono_coords, mono_radii, mono_coords, mono_radii, exclude_self_indices=self_idx)
-        sasa_crys = compute_shrake_rupley_sasa(mono_coords, mono_radii, crys_coords, crys_radii, exclude_self_indices=self_idx)
+            # Build exact deposited Biological Assembly environment (e.g. dimer in 4RT7) & full crystal lattice
+            asm_coords, asm_radii = build_deposited_assembly_env(st, asm_num, mono_coords, mono_radii)
+            crys_coords, crys_radii, n_mates = build_crystal_lattice_environment(st, mono_coords, mono_radii, cutoff=8.5)
 
-        for i, a in enumerate(atoms_info):
-            a["sasa_bio1"] = float(sasa_bio1[i])
-            a["sasa_crys"] = float(sasa_crys[i])
-            a["delta_sasa"] = float(sasa_bio1[i] - sasa_crys[i])
+            self_idx = np.arange(len(mono_coords))
+            sasa_bio1 = compute_shrake_rupley_sasa(mono_coords, mono_radii, mono_coords, mono_radii, exclude_self_indices=self_idx)
+            sasa_asm = compute_shrake_rupley_sasa(mono_coords, mono_radii, asm_coords, asm_radii, exclude_self_indices=self_idx)
+            sasa_crys = compute_shrake_rupley_sasa(mono_coords, mono_radii, crys_coords, crys_radii, exclude_self_indices=self_idx)
 
-        # Geometric kinase hallmarks (UniProt P36888 canonical numbering verified against PDB resseq)
-        k644_nz = get_atom_coord(atoms_info, 644, "NZ")
-        k644_ca = get_atom_coord(atoms_info, 644, "CA")
-        e661_cd = get_atom_coord(atoms_info, 661, "CD")
-        m665_ca = get_atom_coord(atoms_info, 665, "CA")
-        f830_cz = get_atom_coord(atoms_info, 830, "CZ")
-        c695_sg = get_atom_coord(atoms_info, 695, "SG")
-        d835_ca = get_atom_coord(atoms_info, 835, "CA")
-        jm_res_present = any((not a["is_lig"]) and (585 <= a["resseq"] <= 602) for a in atoms_info)
+            for i, a in enumerate(atoms_info):
+                a["sasa_bio1"] = float(sasa_bio1[i])
+                a["sasa_asm"] = float(sasa_asm[i])
+                a["sasa_crys"] = float(sasa_crys[i])
+                a["delta_sasa"] = float(sasa_bio1[i] - sasa_crys[i])
 
-        d_k644_e661 = round(float(np.linalg.norm(k644_nz - e661_cd)), 2) if (k644_nz is not None and e661_cd is not None) else np.nan
-        # Modi-Dunbrack (PNAS 2019, PMID: 30867294) DFG coordinates: D1 = dist(alphaC-Glu+4 CA [M665], F830 CZ); D2 = dist(K644 CA, F830 CZ)
-        d1_m665_f830 = round(float(np.linalg.norm(m665_ca - f830_cz)), 2) if (m665_ca is not None and f830_cz is not None) else np.nan
-        d2_k644_f830 = round(float(np.linalg.norm(k644_ca - f830_cz)), 2) if (k644_ca is not None and f830_cz is not None) else np.nan
+            # Geometric kinase hallmarks (UniProt P36888 canonical numbering verified against PDB resseq)
+            k644_nz = get_atom_coord(atoms_info, 644, "NZ")
+            k644_ca = get_atom_coord(atoms_info, 644, "CA")
+            e661_cd = get_atom_coord(atoms_info, 661, "CD")
+            m665_ca = get_atom_coord(atoms_info, 665, "CA")
+            f830_cz = get_atom_coord(atoms_info, 830, "CZ")
+            c695_sg = get_atom_coord(atoms_info, 695, "SG")
+            d835_ca = get_atom_coord(atoms_info, 835, "CA")
+            jm_res_present = any((not a["is_lig"]) and (585 <= a["resseq"] <= 602) for a in atoms_info)
 
-        if pd.notna(d1_m665_f830) and pd.notna(d2_k644_f830):
-            if d1_m665_f830 > 11.0 and d2_k644_f830 < 14.0:
-                dfg_geom = "DFG-out (Modi-Dunbrack D1>11A)"
-            elif d1_m665_f830 <= 11.0 and d2_k644_f830 >= 11.0:
-                dfg_geom = "DFG-in (Modi-Dunbrack D1<=11A)"
+            d_k644_e661 = round(float(np.linalg.norm(k644_nz - e661_cd)), 2) if (k644_nz is not None and e661_cd is not None) else np.nan
+            d1_m665_f830 = round(float(np.linalg.norm(m665_ca - f830_cz)), 2) if (m665_ca is not None and f830_cz is not None) else np.nan
+            d2_k644_f830 = round(float(np.linalg.norm(k644_ca - f830_cz)), 2) if (k644_ca is not None and f830_cz is not None) else np.nan
+
+            if pd.notna(d1_m665_f830) and pd.notna(d2_k644_f830):
+                if d1_m665_f830 > 11.0 and d2_k644_f830 < 14.0:
+                    dfg_geom = "DFG-out (Modi-Dunbrack D1>11A)"
+                elif d1_m665_f830 <= 11.0 and d2_k644_f830 >= 11.0:
+                    dfg_geom = "DFG-in (Modi-Dunbrack D1<=11A)"
+                else:
+                    dfg_geom = "DFG-inter"
             else:
-                dfg_geom = "DFG-inter"
-        else:
-            dfg_geom = "DFG-disordered"
+                dfg_geom = "DFG-disordered"
 
-        d_lig_f691 = min_dist_res_to_lig(atoms_info, 691)
-        d_lig_c694 = min_dist_res_to_lig(atoms_info, 694)
-        d_lig_e661 = min_dist_res_to_lig(atoms_info, 661)
-        d_lig_m665 = min_dist_res_to_lig(atoms_info, 665)
-        d_lig_l668 = min_dist_res_to_lig(atoms_info, 668)
-        d_lig_d835 = min_dist_res_to_lig(atoms_info, 835)
-        if lig_atoms := [a for a in atoms_info if a["is_lig"]]:
-            pocket_class = "Type_II_BackPocket" if (pd.notna(d_lig_e661) and d_lig_e661 <= 3.5 and pd.notna(d_lig_l668) and d_lig_l668 <= 5.5) else "Type_I_ATP_FrontCleft"
-        else:
-            pocket_class = "Apo_JM_Autoinhibited"
-        if lig_atoms and c695_sg is not None:
-            d_lig_c695 = round(float(min(np.linalg.norm(a["coord"] - c695_sg) for a in lig_atoms)), 2)
-        else:
-            d_lig_c695 = np.nan
+            d_lig_f691 = min_dist_res_to_lig(atoms_info, 691)
+            d_lig_c694 = min_dist_res_to_lig(atoms_info, 694)
+            d_lig_e661 = min_dist_res_to_lig(atoms_info, 661)
+            d_lig_m665 = min_dist_res_to_lig(atoms_info, 665)
+            d_lig_l668 = min_dist_res_to_lig(atoms_info, 668)
+            d_lig_d835 = min_dist_res_to_lig(atoms_info, 835)
+            if lig_atoms := [a for a in atoms_info if a["is_lig"]]:
+                pocket_class = "Type_II_BackPocket" if (pd.notna(d_lig_e661) and d_lig_e661 <= 3.5 and pd.notna(d_lig_l668) and d_lig_l668 <= 5.5) else "Type_I_ATP_FrontCleft"
+            else:
+                pocket_class = "Apo_JM_Autoinhibited"
+            if lig_atoms and c695_sg is not None:
+                d_lig_c695 = round(float(min(np.linalg.norm(a["coord"] - c695_sg) for a in lig_atoms)), 2)
+            else:
+                d_lig_c695 = np.nan
 
-        # Ligand SASA & top solvent-exposed exit-vector atoms
-        lig_tot_bio1 = round(sum(a["sasa_bio1"] for a in lig_atoms), 2) if lig_atoms else np.nan
-        lig_tot_crys = round(sum(a["sasa_crys"] for a in lig_atoms), 2) if lig_atoms else np.nan
-        lig_delta = round(lig_tot_bio1 - lig_tot_crys, 2) if lig_atoms else np.nan
+            # Ligand SASA & top solvent-exposed exit-vector atoms
+            lig_tot_bio1 = round(sum(a["sasa_bio1"] for a in lig_atoms), 2) if lig_atoms else np.nan
+            lig_tot_asm = round(sum(a["sasa_asm"] for a in lig_atoms), 2) if lig_atoms else np.nan
+            lig_tot_crys = round(sum(a["sasa_crys"] for a in lig_atoms), 2) if lig_atoms else np.nan
+            lig_delta = round(lig_tot_bio1 - lig_tot_crys, 2) if lig_atoms else np.nan
 
-        top_exit_atom = ""
-        top_exit_bio1 = np.nan
-        top_exit_crys = np.nan
-        exit_anchor_coord = None
+            top_exit_atom = ""
+            top_exit_bio1 = np.nan
+            top_exit_crys = np.nan
+            exit_anchor_coord = None
 
-        if lig_atoms:
-            lig_sorted = sorted(lig_atoms, key=lambda x: x["sasa_bio1"], reverse=True)
-            top_exit_atom = f"{lig_sorted[0]['atom_name']} ({lig_sorted[0]['element']})"
-            top_exit_bio1 = round(lig_sorted[0]["sasa_bio1"], 2)
-            top_exit_crys = round(lig_sorted[0]["sasa_crys"], 2)
-            exit_anchor_coord = lig_sorted[0]["coord"]
+            if lig_atoms:
+                lig_sorted = sorted(lig_atoms, key=lambda x: x["sasa_bio1"], reverse=True)
+                top_exit_atom = f"{lig_sorted[0]['atom_name']} ({lig_sorted[0]['element']})"
+                top_exit_bio1 = round(lig_sorted[0]["sasa_bio1"], 2)
+                top_exit_crys = round(lig_sorted[0]["sasa_crys"], 2)
+                exit_anchor_coord = lig_sorted[0]["coord"]
 
-            # Export top 10 most solvent-exposed ligand atoms for each complex
-            for rank, la in enumerate(lig_sorted[:10], 1):
-                d_f691_a = (
-                    round(
-                        float(
-                            min(
-                                np.linalg.norm(la["coord"] - pa["coord"])
-                                for pa in atoms_info
-                                if (not pa["is_lig"]) and pa["resseq"] == 691
-                            )
-                        ),
-                        2,
+                for rank, la in enumerate(lig_sorted[:10], 1):
+                    d_f691_a = (
+                        round(
+                            float(
+                                min(
+                                    np.linalg.norm(la["coord"] - pa["coord"])
+                                    for pa in atoms_info
+                                    if (not pa["is_lig"]) and pa["resseq"] == 691
+                                )
+                            ),
+                            2,
+                        )
+                        if any((not pa["is_lig"]) and pa["resseq"] == 691 for pa in atoms_info)
+                        else np.nan
                     )
-                    if any((not pa["is_lig"]) and pa["resseq"] == 691 for pa in atoms_info)
-                    else np.nan
-                )
-                exit_rows.append(
+                    exit_rows.append(
+                        {
+                            "PDB_ID": row_pdb_id,
+                            "Assembly_Chain": f"Asm{asm_num}_Ch{ch_name}",
+                            "Ligand_CCD": entry["lig"],
+                            "Ligand_Name": entry["lig_name"],
+                            "Space_Group": sg_name,
+                            "Rank": rank,
+                            "Atom_Name": la["atom_name"],
+                            "Element": la["element"],
+                            "SASA_Bio1_A2": round(la["sasa_bio1"], 2),
+                            "SASA_DepositedAsm_A2": round(la["sasa_asm"], 2),
+                            "SASA_Crystal_A2": round(la["sasa_crys"], 2),
+                            "Lattice_DeltaSASA_A2": round(la["delta_sasa"], 2),
+                            "Dist_to_F691_A": d_f691_a,
+                        }
+                    )
+            else:
+                exit_anchor_coord = k644_nz
+
+            # Audit ALL lysines in selected chain with STRICT resolved-NZ (occ > 0) enforcement
+            lys_by_res: dict[int, list[dict[str, Any]]] = {}
+            for a in atoms_info:
+                if (not a["is_lig"]) and a["resname"] == "LYS":
+                    lys_by_res.setdefault(a["resseq"], []).append(a)
+
+            n_exposed_resolved_nz = 0
+            n_exposed_partial_nonz = 0
+            k644_sc_sasa = np.nan
+            sc_order = ["CB", "CG", "CD", "CE", "NZ"]
+            for rseq, latoms in sorted(lys_by_res.items()):
+                sc_atoms = [a for a in latoms if not a["is_backbone"]]
+                sc_names = {a["atom_name"] for a in sc_atoms}
+                term_atom = "Backbone_Only"
+                for nm in sc_order:
+                    if nm in sc_names:
+                        term_atom = nm
+                sc_bio1 = round(sum(a["sasa_bio1"] for a in sc_atoms), 2)
+                sc_asm = round(sum(a["sasa_asm"] for a in sc_atoms), 2)
+                sc_crys = round(sum(a["sasa_crys"] for a in sc_atoms), 2)
+                sc_delta = round(sc_bio1 - sc_crys, 2)
+                nz_list = [a["coord"] for a in latoms if a["atom_name"] == "NZ" and a["occ"] > 0.0]
+                nz_resolved = len(nz_list) > 0
+                if nz_resolved and exit_anchor_coord is not None:
+                    dist_nz = round(float(np.linalg.norm(nz_list[0] - exit_anchor_coord)), 2)
+                else:
+                    dist_nz = np.nan
+                # Partial-chain centroid distance stored strictly in separate column when NZ is absent
+                if (not nz_resolved) and exit_anchor_coord is not None:
+                    cent = np.mean([a["coord"] for a in latoms], axis=0)
+                    dist_partial = round(float(np.linalg.norm(cent - exit_anchor_coord)), 2)
+                else:
+                    dist_partial = np.nan
+
+                is_cat = rseq == 644
+                if is_cat:
+                    k644_sc_sasa = sc_bio1
+                # Strict resolved-NZ accessibility (primary metric!)
+                qual_bio1 = nz_resolved and (sc_bio1 >= 40.0) and pd.notna(dist_nz) and (dist_nz <= 30.0) and (not is_cat)
+                qual_crys = nz_resolved and (sc_crys >= 40.0) and pd.notna(dist_nz) and (dist_nz <= 30.0) and (not is_cat)
+                partial_near = (not nz_resolved) and (sc_bio1 >= 40.0) and pd.notna(dist_partial) and (dist_partial <= 30.0) and (not is_cat)
+                if qual_bio1:
+                    n_exposed_resolved_nz += 1
+                if partial_near:
+                    n_exposed_partial_nonz += 1
+                lysine_rows.append(
                     {
-                        "PDB_ID": pdb_id,
-                        "Ligand_CCD": entry["lig"],
-                        "Ligand_Name": entry["lig_name"],
+                        "PDB_ID": row_pdb_id,
+                        "Assembly_Chain": f"Asm{asm_num}_Ch{ch_name}",
+                        "Ligand_CCD": entry["lig"] or "APO",
                         "Space_Group": sg_name,
-                        "Rank": rank,
-                        "Atom_Name": la["atom_name"],
-                        "Element": la["element"],
-                        "SASA_Bio1_A2": round(la["sasa_bio1"], 2),
-                        "SASA_Crystal_A2": round(la["sasa_crys"], 2),
-                        "Lattice_DeltaSASA_A2": round(la["delta_sasa"], 2),
-                        "Dist_to_F691_A": d_f691_a,
+                        "Lys_ResSeq": rseq,
+                        "Is_Catalytic_K644": is_cat,
+                        "NZ_Resolved": nz_resolved,
+                        "Terminal_SideChain_Atom": term_atom,
+                        "N_SC_Heavy_Atoms": len(sc_atoms),
+                        "SC_SASA_Bio1_A2": sc_bio1,
+                        "SC_SASA_DepositedAsm_A2": sc_asm,
+                        "SC_SASA_Crystal_A2": sc_crys,
+                        "SC_Lattice_DeltaSASA_A2": sc_delta,
+                        "Dist_NZ_to_ExitVector_A": dist_nz,
+                        "Dist_PartialCentroid_NoNZ_A": dist_partial,
+                        "Accessible_Bio1_ge40_le30A": qual_bio1,
+                        "Accessible_Crystal_ge40_le30A": qual_crys,
+                        "Crystal_Masked": qual_bio1 and (not qual_crys),
+                        "Partial_SideChain_Near_Exit": partial_near,
                     }
                 )
-        else:
-            # Apo 1RJB: use K644 NZ as pocket reference center
-            exit_anchor_coord = k644_nz
 
-        # Audit ALL lysines in primary chain (side-chain SASA in Bio1 & Crystal + distance to exit anchor)
-        lys_by_res: dict[int, list[dict[str, Any]]] = {}
-        for a in atoms_info:
-            if (not a["is_lig"]) and a["resname"] == "LYS":
-                lys_by_res.setdefault(a["resseq"], []).append(a)
-
-        n_exposed_30a = 0
-        for rseq, latoms in sorted(lys_by_res.items()):
-            sc_atoms = [a for a in latoms if not a["is_backbone"]]
-            sc_bio1 = round(sum(a["sasa_bio1"] for a in sc_atoms), 2)
-            sc_crys = round(sum(a["sasa_crys"] for a in sc_atoms), 2)
-            sc_delta = round(sc_bio1 - sc_crys, 2)
-            nz_list = [a["coord"] for a in latoms if a["atom_name"] == "NZ"]
-            ref_pt = nz_list[0] if nz_list else np.mean([a["coord"] for a in latoms], axis=0)
-            dist_exit = round(float(np.linalg.norm(ref_pt - exit_anchor_coord)), 2) if exit_anchor_coord is not None else np.nan
-            is_cat = rseq == 644
-            qual_bio1 = (sc_bio1 >= 40.0) and pd.notna(dist_exit) and (dist_exit <= 30.0) and (not is_cat)
-            qual_crys = (sc_crys >= 40.0) and pd.notna(dist_exit) and (dist_exit <= 30.0) and (not is_cat)
-            if qual_bio1:
-                n_exposed_30a += 1
-            lysine_rows.append(
+            summary_rows.append(
                 {
-                    "PDB_ID": pdb_id,
+                    "PDB_ID": row_pdb_id,
+                    "Assembly_Chain": f"Asm{asm_num}_Ch{ch_name}",
+                    "Deposited_Assembly_State": asm_state,
+                    "Domain": "Kinase_Sensitivity" if is_sens else entry["domain"],
                     "Ligand_CCD": entry["lig"] or "APO",
+                    "Ligand_Name": entry["lig_name"] + (f" [Asm2 Ch {ch_name}]" if is_sens else ""),
+                    "Binding_Mode": entry["mode"],
+                    "Resolution_A": res_ang,
+                    "R_Free": r_free_val,
                     "Space_Group": sg_name,
-                    "Lys_ResSeq": rseq,
-                    "Is_Catalytic_K644": is_cat,
-                    "SC_SASA_Bio1_A2": sc_bio1,
-                    "SC_SASA_Crystal_A2": sc_crys,
-                    "SC_Lattice_DeltaSASA_A2": sc_delta,
-                    "Dist_NZ_to_ExitVector_A": dist_exit,
-                    "Accessible_Bio1_ge40_le30A": qual_bio1,
-                    "Accessible_Crystal_ge40_le30A": qual_crys,
-                    "Crystal_Masked": qual_bio1 and (not qual_crys),
+                    "ASU_Chains": n_chains,
+                    "Primary_Chain_Residues": len(best_chain.get_polymer()),
+                    "PMID": entry["pmid"],
+                    "DFG_State_Geom": dfg_geom,
+                    "Pocket_Occupancy_Geom": pocket_class,
+                    "K644_E661_SaltBridge_A": d_k644_e661,
+                    "ModiDunbrack_D1_M665_F830_A": d1_m665_f830,
+                    "ModiDunbrack_D2_K644_F830_A": d2_k644_f830,
+                    "Lig_to_C694_Hinge_A": d_lig_c694,
+                    "Lig_to_E661_BackPocket_A": d_lig_e661,
+                    "Lig_to_M665_BackPocket_A": d_lig_m665,
+                    "Lig_to_L668_BackPocket_A": d_lig_l668,
+                    "Lig_to_F691_Gatekeeper_A": d_lig_f691,
+                    "Lig_to_C695_SG_A": d_lig_c695,
+                    "Lig_to_D835_A": d_lig_d835,
+                    "JM_Domain_Resolved": jm_res_present,
+                    "A_Loop_D835_Resolved": d835_ca is not None,
+                    "Crystal_Contact_Mates": n_mates,
+                    "Lig_Total_SASA_Bio1_A2": lig_tot_bio1,
+                    "Lig_Total_SASA_DepositedAsm_A2": lig_tot_asm,
+                    "Lig_Total_SASA_Crystal_A2": lig_tot_crys,
+                    "Lig_Lattice_DeltaSASA_A2": lig_delta,
+                    "Top_Exit_Atom": top_exit_atom,
+                    "Top_Exit_Atom_SASA_Bio1_A2": top_exit_bio1,
+                    "Top_Exit_Atom_SASA_Crystal_A2": top_exit_crys,
+                    "Exposed_Surface_Lysines_ResolvedNZ_ge40_within30A": n_exposed_resolved_nz,
+                    "Exposed_Surface_Lysines_PartialSC_NoNZ_ge40_within30A": n_exposed_partial_nonz,
+                    "K644_SC_SASA_Bio1_A2": k644_sc_sasa,
+                    "CCD_Canonical_SMILES": ccd_smiles_map.get(entry["lig"], "") if entry["lig"] else "",
                 }
             )
-
-        summary_rows.append(
-            {
-                "PDB_ID": pdb_id,
-                "Domain": entry["domain"],
-                "Ligand_CCD": entry["lig"] or "APO",
-                "Ligand_Name": entry["lig_name"],
-                "Binding_Mode": entry["mode"],
-                "Resolution_A": res_ang,
-                "R_Free": r_free_val,
-                "Space_Group": sg_name,
-                "ASU_Chains": n_chains,
-                "Primary_Chain_Residues": len(best_chain.get_polymer()),
-                "PMID": entry["pmid"],
-                "DFG_State_Geom": dfg_geom,
-                "Pocket_Occupancy_Geom": pocket_class,
-                "K644_E661_SaltBridge_A": d_k644_e661,
-                "ModiDunbrack_D1_M665_F830_A": d1_m665_f830,
-                "ModiDunbrack_D2_K644_F830_A": d2_k644_f830,
-                "Lig_to_C694_Hinge_A": d_lig_c694,
-                "Lig_to_E661_BackPocket_A": d_lig_e661,
-                "Lig_to_M665_BackPocket_A": d_lig_m665,
-                "Lig_to_L668_BackPocket_A": d_lig_l668,
-                "Lig_to_F691_Gatekeeper_A": d_lig_f691,
-                "Lig_to_C695_SG_A": d_lig_c695,
-                "Lig_to_D835_A": d_lig_d835,
-                "JM_Domain_Resolved": jm_res_present,
-                "A_Loop_D835_Resolved": d835_ca is not None,
-                "Crystal_Contact_Mates": n_mates,
-                "Lig_Total_SASA_Bio1_A2": lig_tot_bio1,
-                "Lig_Total_SASA_Crystal_A2": lig_tot_crys,
-                "Lig_Lattice_DeltaSASA_A2": lig_delta,
-                "Top_Exit_Atom": top_exit_atom,
-                "Top_Exit_Atom_SASA_Bio1_A2": top_exit_bio1,
-                "Top_Exit_Atom_SASA_Crystal_A2": top_exit_crys,
-                "Exposed_Surface_Lysines_ge40_within30A": n_exposed_30a,
-                "CCD_Canonical_SMILES": ccd_smiles_map.get(entry["lig"], "") if entry["lig"] else "",
-            }
-        )
 
     sum_df = pd.DataFrame(summary_rows)
     exit_df = pd.DataFrame(exit_rows)
@@ -617,22 +746,22 @@ def main() -> None:
     print(
         sum_df[
             [
-                "PDB_ID", "Ligand_CCD", "Resolution_A", "Space_Group", "DFG_State_Geom",
+                "PDB_ID", "Assembly_Chain", "Ligand_CCD", "Resolution_A", "Space_Group", "DFG_State_Geom",
                 "Pocket_Occupancy_Geom", "ModiDunbrack_D1_M665_F830_A", "Lig_to_E661_BackPocket_A",
                 "Lig_to_L668_BackPocket_A", "Lig_to_F691_Gatekeeper_A", "Lig_to_C695_SG_A",
-                "Lig_Total_SASA_Bio1_A2", "Lig_Total_SASA_Crystal_A2", "Lig_Lattice_DeltaSASA_A2",
-                "Top_Exit_Atom", "Exposed_Surface_Lysines_ge40_within30A",
+                "Lig_Total_SASA_Bio1_A2", "Lig_Total_SASA_DepositedAsm_A2", "Lig_Total_SASA_Crystal_A2", "Lig_Lattice_DeltaSASA_A2",
+                "Top_Exit_Atom", "Exposed_Surface_Lysines_ResolvedNZ_ge40_within30A", "Exposed_Surface_Lysines_PartialSC_NoNZ_ge40_within30A", "K644_SC_SASA_Bio1_A2",
             ]
         ].to_string(index=False)
     )
     print("\n--- Top 3 Exit-Vector Atoms per Kinase-Ligand Complex ---")
     print(exit_df[exit_df["Rank"] <= 3].to_string(index=False))
-    print("\n--- Crystal-Lattice Masked Lysines & Prime Ubiquitination Candidates (6JQR vs 4RT7 vs 4XUF) ---")
+    print("\n--- Resolved-NZ Accessible & Partial-SC Lysines (6JQR, 4RT7, 4XUF Asm1/Asm2, 5X02) ---")
     sub_lys = lys_df[
-        lys_df["PDB_ID"].isin(["6JQR", "4RT7", "4XUF", "5X02"])
-        & ((lys_df["Accessible_Bio1_ge40_le30A"]) | (lys_df["Is_Catalytic_K644"]))
-    ].sort_values(["PDB_ID", "Dist_NZ_to_ExitVector_A"])
-    print(sub_lys[["PDB_ID", "Space_Group", "Lys_ResSeq", "Is_Catalytic_K644", "SC_SASA_Bio1_A2", "SC_SASA_Crystal_A2", "SC_Lattice_DeltaSASA_A2", "Dist_NZ_to_ExitVector_A", "Crystal_Masked"]].to_string(index=False))
+        lys_df["PDB_ID"].isin(["6JQR", "4RT7", "4XUF", "4XUF_Asm2_ChB", "5X02"])
+        & ((lys_df["Accessible_Bio1_ge40_le30A"]) | (lys_df["Partial_SideChain_Near_Exit"]) | (lys_df["Is_Catalytic_K644"]))
+    ].sort_values(["PDB_ID", "NZ_Resolved", "Dist_NZ_to_ExitVector_A"], ascending=[True, False, True])
+    print(sub_lys[["PDB_ID", "Assembly_Chain", "Lys_ResSeq", "NZ_Resolved", "Terminal_SideChain_Atom", "SC_SASA_Bio1_A2", "SC_SASA_DepositedAsm_A2", "SC_SASA_Crystal_A2", "SC_Lattice_DeltaSASA_A2", "Dist_NZ_to_ExitVector_A", "Dist_PartialCentroid_NoNZ_A", "Crystal_Masked"]].to_string(index=False))
 
 
 if __name__ == "__main__":

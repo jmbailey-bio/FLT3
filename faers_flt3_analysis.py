@@ -18,7 +18,7 @@ Methodological Rigor:
     (b) Venetoclax (+/- HMA) co-exposure -> Febrile neutropenia/cytopenia/sepsis/TLS/QTc,
     (c) IDH1/2i confounder ablation on gilteritinib Differentiation Syndrome,
     (d) Statin & Levothyroxine negative-control concomitant exposures.
-  - Parses verbatim 2024-2026 NIH DailyMed SPL XML labels for XOSPATA, VANFLYTA,
+  - Parses verbatim 2023-2026 NIH DailyMed SPL XML labels for XOSPATA, VANFLYTA,
     RYDAPT, VENCLEXTA, and NEXAVAR (verifying non-empty setId & versionNumber).
 """
 
@@ -78,7 +78,15 @@ CONCOMITANT_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b(POSACONAZOLE|NOXAFIL|VORICONAZOLE|VFEND|ITRACONAZOLE|SPORANOX|"
         r"FLUCONAZOLE|DIFLUCAN|ISAVUCONAZOLE|ISAVUCONAZONIUM|CRESEMBA|KETOCONAZOLE)\b"
     ),
+    "azole_excl_isavu": re.compile(
+        r"\b(POSACONAZOLE|NOXAFIL|VORICONAZOLE|VFEND|ITRACONAZOLE|SPORANOX|"
+        r"FLUCONAZOLE|DIFLUCAN|KETOCONAZOLE)\b"
+    ),
     "strong_azole": re.compile(r"\b(POSACONAZOLE|NOXAFIL|VORICONAZOLE|VFEND|ITRACONAZOLE|SPORANOX|KETOCONAZOLE)\b"),
+    "posaconazole": re.compile(r"\b(POSACONAZOLE|NOXAFIL)\b"),
+    "voriconazole": re.compile(r"\b(VORICONAZOLE|VFEND)\b"),
+    "fluconazole": re.compile(r"\b(FLUCONAZOLE|DIFLUCAN)\b"),
+    "isavuconazole": re.compile(r"\b(ISAVUCONAZOLE|ISAVUCONAZONIUM|CRESEMBA)\b"),
     "qt_comed": re.compile(
         r"\b(ONDANSETRON|ZOFRAN|LEVOFLOXACIN|LEVAQUIN|CIPROFLOXACIN|CIPRO|"
         r"MOXIFLOXACIN|AVELOX|AMIODARONE|CORDARONE|AZITHROMYCIN|ZITHROMAX|"
@@ -91,7 +99,10 @@ CONCOMITANT_PATTERNS: dict[str, re.Pattern[str]] = {
     "levothyroxine_negctrl": re.compile(r"\b(LEVOTHYROXINE|SYNTHROID|EUTHYROX|LEVOXYL)\b"),
 }
 
-# Indication patterns (strict AML vs Systemic Mastocytosis)
+# Single pre-filter alternation for fast Pass 2 DRUG scanning (mathematically identical to testing all patterns)
+ANY_COMED_RE = re.compile("|".join(f"(?:{p.pattern})" for p in CONCOMITANT_PATTERNS.values()))
+
+# Indication patterns (AML, Broad Mastocytosis, and Strict Systemic Mastocytosis sensitivity)
 AML_INDI_RE = re.compile(
     r"(ACUTE MYELOID LEUK|ACUTE MYELOGENOUS LEUK|ACUTE MYELOBLASTIC LEUK|"
     r"ACUTE MONOCYTIC LEUK|ACUTE MONOBLASTIC LEUK|ACUTE MYELOMONOCYTIC LEUK|"
@@ -99,6 +110,7 @@ AML_INDI_RE = re.compile(
     r"LEUKAEMIA MYELOID ACUTE|LEUKEMIA MYELOID ACUTE|\bAML\b)"
 )
 MASTOCYTOSIS_INDI_RE = re.compile(r"(MASTOCYTOSIS|MAST CELL LEUK)")
+SYSTEMIC_MASTO_STRICT_RE = re.compile(r"(SYSTEMIC MASTOCYTOSIS|MAST CELL LEUK)")
 
 # 10 mechanistically grounded MedDRA PT clusters (+ strict single-PT sensitivity clusters)
 AE_CLUSTERS: dict[str, set[str]] = {
@@ -327,16 +339,28 @@ def intervals_overlap(
     return "non_overlapping"
 
 
+def clean_round(val: float, ndigits: int = 3) -> float:
+    if pd.isna(val):
+        return np.nan
+    r = round(float(val), ndigits)
+    return 0.0 if r == 0.0 else r
+
+
 def calc_disprop(a: int, b: int, c: int, d: int) -> dict[str, Any]:
     """Compute ROR (95% CI), PRR, Norén IC & IC025, and two-sided Fisher exact p."""
     N = a + b + c + d
-    # Haldane-Anscombe 0.5 continuity correction when any cell is 0
-    corr = 0.5 if min(a, b, c, d) == 0 else 0.0
-    aa, bb, cc, dd = a + corr, b + corr, c + corr, d + corr
-    ror = (aa * dd) / (bb * cc) if (bb * cc) > 0 else np.nan
-    se_ln_ror = math.sqrt(1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd) if min(aa, bb, cc, dd) > 0 else np.nan
-    ror_lo = math.exp(math.log(ror) - 1.96 * se_ln_ror) if pd.notna(ror) and ror > 0 else np.nan
-    ror_hi = math.exp(math.log(ror) + 1.96 * se_ln_ror) if pd.notna(ror) and ror > 0 else np.nan
+    # Undefined ROR when both exposed and comparator have 0 events (avoids spurious Haldane inflation)
+    if a == 0 and c == 0:
+        ror = ror_lo = ror_hi = np.nan
+        corr = 0.0
+    else:
+        # Haldane-Anscombe 0.5 continuity correction when any single cell is 0
+        corr = 0.5 if min(a, b, c, d) == 0 else 0.0
+        aa, bb, cc, dd = a + corr, b + corr, c + corr, d + corr
+        ror = (aa * dd) / (bb * cc) if (bb * cc) > 0 else np.nan
+        se_ln_ror = math.sqrt(1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd) if min(aa, bb, cc, dd) > 0 else np.nan
+        ror_lo = math.exp(math.log(ror) - 1.96 * se_ln_ror) if pd.notna(ror) and ror > 0 else np.nan
+        ror_hi = math.exp(math.log(ror) + 1.96 * se_ln_ror) if pd.notna(ror) and ror > 0 else np.nan
 
     p1 = (a / (a + b)) if (a + b) > 0 else 0.0
     p2 = (c / (c + d)) if (c + d) > 0 else 0.0
@@ -353,14 +377,14 @@ def calc_disprop(a: int, b: int, c: int, d: int) -> dict[str, Any]:
         "b_drug_noae": int(b),
         "c_comp_ae": int(c),
         "d_comp_noae": int(d),
-        "Drug_AE_Pct": round(100.0 * p1, 2),
-        "Comp_AE_Pct": round(100.0 * p2, 2),
-        "ROR": round(float(ror), 3) if pd.notna(ror) else np.nan,
-        "ROR_CI95_Low": round(float(ror_lo), 3) if pd.notna(ror_lo) else np.nan,
-        "ROR_CI95_High": round(float(ror_hi), 3) if pd.notna(ror_hi) else np.nan,
-        "PRR": round(float(prr), 3) if pd.notna(prr) else np.nan,
-        "IC": round(float(ic), 3) if pd.notna(ic) else np.nan,
-        "IC025": round(float(ic025), 3) if pd.notna(ic025) else np.nan,
+        "Drug_AE_Pct": clean_round(100.0 * p1, 2),
+        "Comp_AE_Pct": clean_round(100.0 * p2, 2),
+        "ROR": clean_round(ror, 3),
+        "ROR_CI95_Low": clean_round(ror_lo, 3),
+        "ROR_CI95_High": clean_round(ror_hi, 3),
+        "PRR": clean_round(prr, 3),
+        "IC": clean_round(ic, 3),
+        "IC025": clean_round(ic025, 3),
         "Fisher_p": float(p_fisher),
         "Haldane_Corrected": corr > 0,
     }
@@ -387,14 +411,15 @@ def fetch_and_parse_dailymed_labels() -> pd.DataFrame:
         eff_val = eff_el.attrib.get("value", "") if eff_el is not None else ""
         assert set_id_val and ver_val, f"Empty setId or versionNumber in DailyMed SPL XML for {brand}!"
 
-        # Extract key LOINC sections: 34066-1 Boxed Warning, 43685-7 Warnings & Precautions, 34073-7 Drug Interactions, 34067-9 Indications
+        # Extract key LOINC sections: 34066-1 Boxed Warning, 43685-7 Warnings & Precautions,
+        # 34073-7 Drug Interactions, 34067-9 Indications, 34068-7 Dosage & Admin, 34084-4 Adverse Reactions
         sec_texts: dict[str, str] = {}
         for sec in root.findall(".//hl7:section", ns):
             code_el = sec.find("hl7:code", ns)
             if code_el is None:
                 continue
             code = code_el.attrib.get("code", "")
-            if code in ("34066-1", "43685-7", "34073-7", "34067-9"):
+            if code in ("34066-1", "43685-7", "34073-7", "34067-9", "34068-7", "34084-4"):
                 txt = " ".join("".join(sec.itertext()).split())
                 if code not in sec_texts or len(txt) > len(sec_texts[code]):
                     sec_texts[code] = txt
@@ -403,7 +428,10 @@ def fetch_and_parse_dailymed_labels() -> pd.DataFrame:
         wp = sec_texts.get("43685-7", "")
         ddi = sec_texts.get("34073-7", "")
         ind = sec_texts.get("34067-9", "")
+        dos = sec_texts.get("34068-7", "")
+        ar = sec_texts.get("34084-4", "")
         full_warn = f"{bw} {wp} {ddi}".upper()
+        dos_ar = f"{dos} {ar}".upper()
 
         rows.append(
             {
@@ -415,6 +443,7 @@ def fetch_and_parse_dailymed_labels() -> pd.DataFrame:
                 "Has_Boxed_Warning": bool(bw),
                 "Boxed_Warning_Excerpt": bw[:420],
                 "Label_QTc_Warning": "QT" in full_warn and ("PROLONG" in full_warn or "TORSADE" in full_warn),
+                "Label_QTc_ECG_Guidance_Sec2_6": ("QT" in dos_ar) and ("PROLONG" in dos_ar or "ELECTROCARDIOGRAM" in dos_ar or "ECG" in dos_ar),
                 "Label_REMS_Required": "REMS" in full_warn,
                 "Label_Differentiation_Syndrome": "DIFFERENTIATION SYNDROME" in full_warn,
                 "Label_PRES": "POSTERIOR REVERSIBLE ENCEPHALOPATHY" in full_warn,
@@ -509,11 +538,14 @@ def main() -> None:
     global_ae_counts: Counter[str] = Counter()
     aml_pids: set[int] = set()
     aml_ae_counts: Counter[str] = Counter()
+    aml_case_comeds: dict[int, set[str]] = defaultdict(set)
+    aml_case_qtc_aes: dict[int, set[str]] = defaultdict(set)
     masto_pids: set[int] = set()
     masto_ae_counts: Counter[str] = Counter()
+    masto_strict_pids: set[int] = set()
+    masto_strict_ae_counts: Counter[str] = Counter()
 
-    # Track detailed per-case data for every case containing ANY FLT3i as PS (or SS/C/I for audit)
-    # Primary analysis strictly uses PS (Primary Suspect) excluding DN
+    # Track detailed per-case data for every case containing ANY FLT3i as PS (excluding DN)
     flt3_ps_pids: dict[str, set[int]] = defaultdict(set)
     flt3_ps_drug_seqs: dict[int, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     flt3_case_comeds: dict[int, set[str]] = defaultdict(set)
@@ -522,6 +554,7 @@ def main() -> None:
     flt3_case_outc: dict[int, set[str]] = defaultdict(set)
     flt3_case_ps_aml: set[int] = set()
     flt3_case_ps_masto: set[int] = set()
+    flt3_case_ps_masto_strict: set[int] = set()
     flt3_case_ther: dict[int, dict[str, list[tuple[int | None, int | None]]]] = defaultdict(lambda: defaultdict(list))
 
     # Map PT -> list of cluster names for fast lookup
@@ -580,20 +613,21 @@ def main() -> None:
                                 flt3_ps_drug_seqs[pid][fk].add(dseq)
                                 q_flt3_pids.add(pid)
 
-                    # Store concomitant matches temporarily for all active cases; filter to q_flt3_pids after DRUG pass
-                    for ck, cpat in CONCOMITANT_PATTERNS.items():
-                        if cpat.search(dtext):
-                            q_comed_tmp[pid].append((ck, dseq))
+                    # Store concomitant matches temporarily for all active cases; single pre-filter skips >95% of non-matching rows
+                    if ANY_COMED_RE.search(dtext):
+                        for ck, cpat in CONCOMITANT_PATTERNS.items():
+                            if cpat.search(dtext):
+                                q_comed_tmp[pid].append((ck, dseq))
 
             for pid in q_flt3_pids:
                 for ck, dseq in q_comed_tmp.get(pid, []):
                     flt3_case_comeds[pid].add(ck)
                     flt3_case_comed_seqs[pid][ck].add(dseq)
-            del q_comed_tmp
 
-            # 2B. INDI: explicit INDI_DRUG_SEQ -> PS drug_seq linkage for AML_Only & Systemic_Mastocytosis!
+            # 2B. INDI: explicit INDI_DRUG_SEQ -> PS drug_seq linkage for AML_Only & Mastocytosis!
             q_aml_pids: set[int] = set()
             q_masto_pids: set[int] = set()
+            q_masto_strict_pids: set[int] = set()
             indi_m = find_member(zf, "INDI")
             if indi_m is not None:
                 with zf.open(indi_m) as fh:
@@ -625,12 +659,24 @@ def main() -> None:
                             q_masto_pids.add(pid)
                             if pid in q_flt3_pids:
                                 flt3_case_ps_masto.add(pid)
+                            if SYSTEMIC_MASTO_STRICT_RE.search(ipt):
+                                q_masto_strict_pids.add(pid)
+                                if pid in q_flt3_pids:
+                                    flt3_case_ps_masto_strict.add(pid)
+
+            # Record concomitant azole/QT drugs for ALL AML cases (enabling non-FLT3i AML azole baseline!)
+            for pid in q_aml_pids:
+                for ck, _ in q_comed_tmp.get(pid, []):
+                    if ck in ("azole_cyp3a4", "azole_excl_isavu", "strong_azole", "posaconazole", "voriconazole", "fluconazole", "isavuconazole", "qt_comed"):
+                        aml_case_comeds[pid].add(ck)
+            del q_comed_tmp
 
             aml_pids.update(q_aml_pids)
             masto_pids.update(q_masto_pids)
+            masto_strict_pids.update(q_masto_strict_pids)
             del q_ps_seqs
 
-            # 2C. REAC: record AE cluster hits across Global, AML_Only, Systemic_Mastocytosis, and FLT3i cases
+            # 2C. REAC: record AE cluster hits across Global, AML_Only, Mastocytosis, and FLT3i cases
             q_case_clusters: dict[int, set[str]] = defaultdict(set)
             reac_m = find_member(zf, "REAC")
             if reac_m is not None:
@@ -657,13 +703,18 @@ def main() -> None:
             for pid, cset in q_case_clusters.items():
                 is_aml = pid in q_aml_pids
                 is_masto = pid in q_masto_pids
+                is_masto_s = pid in q_masto_strict_pids
                 is_flt3 = pid in q_flt3_pids
                 for c in cset:
                     global_ae_counts[c] += 1
                     if is_aml:
                         aml_ae_counts[c] += 1
+                        if c in ("QTc_Prolongation_TdP_Arrhythmia", "QTc_Strict_ECG_TdP"):
+                            aml_case_qtc_aes[pid].add(c)
                     if is_masto:
                         masto_ae_counts[c] += 1
+                    if is_masto_s:
+                        masto_strict_ae_counts[c] += 1
                 if is_flt3:
                     flt3_case_aes[pid].update(cset)
             del q_case_clusters
@@ -715,12 +766,26 @@ def main() -> None:
 
     n_aml_total = len(aml_pids)
     n_masto_total = len(masto_pids)
-    print(f"Pass 2 complete: Global N={total_global_cases:,} | PS-linked AML_Only N={n_aml_total:,} | PS-linked Mastocytosis N={n_masto_total:,}")
+    n_masto_strict_total = len(masto_strict_pids)
+    print(
+        f"Pass 2 complete: Global N={total_global_cases:,} | PS-linked AML_Only N={n_aml_total:,} "
+        f"| Mastocytosis Broad N={n_masto_total:,} | Strict Systemic Mastocytosis N={n_masto_strict_total:,}"
+    )
     for fk in ["gilteritinib", "quizartinib", "midostaurin", "sorafenib"]:
         all_p = flt3_ps_pids[fk]
         aml_p = all_p & flt3_case_ps_aml
         masto_p = all_p & flt3_case_ps_masto
-        print(f"  {fk:14s}: Global PS={len(all_p):5d} | AML_Only PS={len(aml_p):5d} | Mastocytosis PS={len(masto_p):4d}")
+        masto_sp = all_p & flt3_case_ps_masto_strict
+        print(f"  {fk:14s}: Global PS={len(all_p):5d} | AML_Only PS={len(aml_p):5d} | Masto Broad={len(masto_p):4d} | Masto Strict={len(masto_sp):4d}")
+
+    # Derived isavuconazole_only flag (isavuconazole WITHOUT any QTc-prolonging triazole)
+    for pid in set(flt3_case_comeds.keys()):
+        if "isavuconazole" in flt3_case_comeds[pid] and "azole_excl_isavu" not in flt3_case_comeds[pid]:
+            flt3_case_comeds[pid].add("isavuconazole_only")
+            flt3_case_comed_seqs[pid]["isavuconazole_only"].update(flt3_case_comed_seqs[pid]["isavuconazole"])
+    for pid in set(aml_case_comeds.keys()):
+        if "isavuconazole" in aml_case_comeds[pid] and "azole_excl_isavu" not in aml_case_comeds[pid]:
+            aml_case_comeds[pid].add("isavuconazole_only")
 
     # 1. Cohort Demographics & Outcomes CSV
     demo_rows = []
@@ -802,15 +867,24 @@ def main() -> None:
             row2.update(calc_disprop(a2, b2, c2, d2))
             dis_rows.append(row2)
 
-            # Systemic Mastocytosis sensitivity for midostaurin
+            # Broad Mastocytosis & Strict Systemic Mastocytosis sensitivity for midostaurin
             if fk == "midostaurin":
                 a3 = sum(1 for p in m_pset if cname in flt3_case_aes[p])
                 b3 = len(m_pset) - a3
                 c3 = masto_ae_counts[cname] - a3
                 d3 = (n_masto_total - len(m_pset)) - c3
-                row3 = {"Stratum": "Systemic_Mastocytosis", "Drug": fk, "AE_Cluster": cname, "N_Stratum_Total": n_masto_total}
+                row3 = {"Stratum": "Mastocytosis_Broad", "Drug": fk, "AE_Cluster": cname, "N_Stratum_Total": n_masto_total}
                 row3.update(calc_disprop(a3, b3, c3, d3))
                 dis_rows.append(row3)
+
+                ms_pset = g_pset & flt3_case_ps_masto_strict
+                a4 = sum(1 for p in ms_pset if cname in flt3_case_aes[p])
+                b4 = len(ms_pset) - a4
+                c4 = masto_strict_ae_counts[cname] - a4
+                d4 = (n_masto_strict_total - len(ms_pset)) - c4
+                row4 = {"Stratum": "Systemic_Mastocytosis_Strict", "Drug": fk, "AE_Cluster": cname, "N_Stratum_Total": n_masto_strict_total}
+                row4.update(calc_disprop(a4, b4, c4, d4))
+                dis_rows.append(row4)
 
     dis_df = pd.DataFrame(dis_rows)
     for st in dis_df["Stratum"].unique():
@@ -846,17 +920,31 @@ def main() -> None:
 
     # 5. Real-World DDI & Confounder Sensitivity Audit (AML_Only + THER Temporal Overlap Verification!)
     ddi_specs = [
-        # CYP3A4 azole antifungal & QT co-med DDIs on QTc/Arrhythmia
-        ("gilteritinib", "azole_cyp3a4", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Azole CYP3A4i DDI on QTc/Arrhythmia"),
-        ("gilteritinib", "strong_azole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Strong Azole (Posa/Vori/Itra) DDI on QTc"),
-        ("gilteritinib", "qt_comed", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QT-Prolonging Co-Med DDI on QTc"),
-        ("quizartinib", "azole_cyp3a4", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Azole CYP3A4i DDI on Quizartinib QTc"),
-        ("quizartinib", "strong_azole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Strong Azole DDI on Quizartinib QTc"),
-        ("quizartinib", "qt_comed", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QT-Prolonging Co-Med DDI on Quizartinib QTc"),
-        ("midostaurin", "azole_cyp3a4", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Azole CYP3A4i DDI on Midostaurin QTc"),
-        ("midostaurin", "strong_azole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Strong Azole DDI on Midostaurin QTc"),
-        ("midostaurin", "qt_comed", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QT-Prolonging Co-Med DDI on Midostaurin QTc"),
-        # Gilteritinib + Venetoclax (+/- HMA) real-world doublet/triplet vs Gilteritinib monotherapy (AML_Only)
+        # CYP3A4 azole antifungal & QT co-med DDIs on Broad & Strict ECG QTc/Arrhythmia
+        ("gilteritinib", "azole_cyp3a4", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "All Azoles (incl. isavuconazole) on Gilt Broad QTc"),
+        ("gilteritinib", "azole_cyp3a4", "QTc_Strict_ECG_TdP", "AML_Only", "All Azoles on Gilt Strict ECG QTc"),
+        ("gilteritinib", "azole_excl_isavu", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QTc-Prolonging Triazoles (excl. isavu) on Gilt Broad QTc"),
+        ("gilteritinib", "azole_excl_isavu", "QTc_Strict_ECG_TdP", "AML_Only", "QTc-Prolonging Triazoles (excl. isavu) on Gilt Strict ECG QTc"),
+        ("gilteritinib", "strong_azole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Strong Azole (Posa/Vori/Itra) on Gilt Broad QTc"),
+        ("gilteritinib", "posaconazole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Posaconazole on Gilt Broad QTc"),
+        ("gilteritinib", "voriconazole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Voriconazole on Gilt Broad QTc"),
+        ("gilteritinib", "fluconazole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Fluconazole (mod CYP3A4i) on Gilt Broad QTc"),
+        ("gilteritinib", "isavuconazole_only", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Isavuconazole-Only (QT-shortening) on Gilt Broad QTc"),
+        ("gilteritinib", "qt_comed", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QT-Prolonging Co-Med on Gilt Broad QTc"),
+        ("quizartinib", "azole_cyp3a4", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "All Azoles (incl. isavuconazole) on Quiz Broad QTc"),
+        ("quizartinib", "azole_cyp3a4", "QTc_Strict_ECG_TdP", "AML_Only", "All Azoles on Quiz Strict ECG QTc"),
+        ("quizartinib", "azole_excl_isavu", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QTc-Prolonging Triazoles (excl. isavu) on Quiz Broad QTc"),
+        ("quizartinib", "azole_excl_isavu", "QTc_Strict_ECG_TdP", "AML_Only", "QTc-Prolonging Triazoles (excl. isavu) on Quiz Strict ECG QTc"),
+        ("quizartinib", "strong_azole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Strong Azole (Posa/Vori/Itra) on Quiz Broad QTc"),
+        ("quizartinib", "posaconazole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Posaconazole on Quiz Broad QTc"),
+        ("quizartinib", "voriconazole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Voriconazole on Quiz Broad QTc"),
+        ("quizartinib", "fluconazole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Fluconazole (mod CYP3A4i, no VANFLYTA 50% cut) on Quiz Broad QTc"),
+        ("quizartinib", "isavuconazole_only", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Isavuconazole-Only (QT-shortening) on Quiz Broad QTc"),
+        ("quizartinib", "qt_comed", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QT-Prolonging Co-Med on Quiz Broad QTc"),
+        ("midostaurin", "azole_cyp3a4", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Azole CYP3A4i on Midostaurin Broad QTc"),
+        ("midostaurin", "strong_azole", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "Strong Azole on Midostaurin Broad QTc"),
+        ("midostaurin", "qt_comed", "QTc_Prolongation_TdP_Arrhythmia", "AML_Only", "QT-Prolonging Co-Med on Midostaurin Broad QTc"),
+        # Gilteritinib + Venetoclax (+/- HMA) real-world doublet/triplet vs Gilteritinib (AML_Only)
         ("gilteritinib", "venetoclax", "Myelosuppression_Febrile_Neutropenia", "AML_Only", "Gilt + Venetoclax Myelotoxicity"),
         ("gilteritinib", "venetoclax", "Sepsis_Invasive_Infection", "AML_Only", "Gilt + Venetoclax Sepsis/Infection"),
         ("gilteritinib", "venetoclax", "Tumor_Lysis_Syndrome", "AML_Only", "Gilt + Venetoclax Tumor Lysis Syndrome"),
@@ -993,6 +1081,41 @@ def main() -> None:
     }
     row_ni.update(calc_disprop(a_ni, b_ni, c_ni, d_ni))
     ddi_rows.append(row_ni)
+
+    # Explicit Non-FLT3i AML Background Azole Baseline (controls for direct azole hERG + telemetry confounding!)
+    all_flt3_aml = set().union(*(flt3_ps_pids[fk] & flt3_case_ps_aml for fk in FLT3_DRUG_PATTERNS))
+    non_flt3_aml = aml_pids - all_flt3_aml
+    for ck_base, desc_base in [
+        ("azole_cyp3a4", "Non-FLT3i AML Background: All Azoles"),
+        ("azole_excl_isavu", "Non-FLT3i AML Background: QTc-Prolonging Triazoles (excl. isavu)"),
+        ("isavuconazole_only", "Non-FLT3i AML Background: Isavuconazole-Only"),
+    ]:
+        for ae_q in ("QTc_Prolongation_TdP_Arrhythmia", "QTc_Strict_ECG_TdP"):
+            exp_b = {p for p in non_flt3_aml if ck_base in aml_case_comeds[p]}
+            unexp_b = non_flt3_aml - exp_b
+            a_b = sum(1 for p in exp_b if ae_q in aml_case_qtc_aes[p])
+            b_b = len(exp_b) - a_b
+            c_b = sum(1 for p in unexp_b if ae_q in aml_case_qtc_aes[p])
+            d_b = len(unexp_b) - c_b
+            row_b = {
+                "Index_Drug": "non_flt3i_aml_background",
+                "Co_Exposed_Class": ck_base,
+                "AE_Cluster": ae_q,
+                "Stratum": "Non_FLT3i_AML_Baseline",
+                "Description": f"{desc_base} ({ae_q})",
+                "N_Exposed": len(exp_b),
+                "N_Unexposed": len(unexp_b),
+                "THER_Overlap_Confirmed_All": np.nan,
+                "THER_NonOverlap_All": np.nan,
+                "THER_DatesMissing_All": np.nan,
+                "THER_Overlap_Confirmed_AE": np.nan,
+                "THER_NonOverlap_AE": np.nan,
+                "THER_DatesMissing_AE": np.nan,
+                "Exposed_Death_Pct": np.nan,
+                "Unexposed_Death_Pct": np.nan,
+            }
+            row_b.update(calc_disprop(a_b, b_b, c_b, d_b))
+            ddi_rows.append(row_b)
 
     ddi_df = pd.DataFrame(ddi_rows)
     ddi_df["BH_FDR"] = multipletests(ddi_df["Fisher_p"], method="fdr_bh")[1]

@@ -28,7 +28,7 @@ HTML_CACHE.parent.mkdir(parents=True, exist_ok=True)
 PRINT_CSS = """
 @page {
   size: letter;
-  margin: 0.62in 0.60in 0.68in 0.60in;
+  margin: 0.56in 0.55in 0.62in 0.55in;
   @bottom-center {
     content: counter(page);
     font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
@@ -39,8 +39,8 @@ PRINT_CSS = """
 * { box-sizing: border-box; }
 body {
   font-family: Georgia, "Times New Roman", serif;
-  font-size: 9.2pt;
-  line-height: 1.40;
+  font-size: 8.95pt;
+  line-height: 1.36;
   color: #111827;
   margin: 0;
   padding: 0;
@@ -119,22 +119,34 @@ td em, .nowrap {
   white-space: nowrap;
   font-style: normal;
 }
+img {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+.table-title {
+  page-break-after: avoid;
+  break-after: avoid;
+  margin: 10px 0 3px 0;
+}
 .fig-block {
   page-break-inside: avoid;
   break-inside: avoid;
-  margin: 8px 0 10px 0;
+  margin: 7px 0 9px 0;
   text-align: center;
 }
 .fig-block img {
+  width: 100%;
   max-width: 100%;
-  max-height: 5.55in;
-  width: auto;
+  max-height: 6.30in;
   height: auto;
+  object-fit: contain;
   display: block;
   margin: 0 auto 4px auto;
 }
 .fig-block.fig-tall img {
-  max-height: 8.35in;
+  max-height: 8.45in;
 }
 .fig-caption {
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
@@ -172,7 +184,7 @@ def find_chrome() -> str:
 
 def embed_images_as_base64(html: str) -> str:
     img_re = re.compile(
-        r'<p><img alt="([^"]*)" src="([^"]+)"\s*/?></p>\s*<p><em>(Figure \d+\.(?:(?!</p>).)*?)</em></p>',
+        r'<p><img alt="([^"]*)" src="([^"]+)"\s*/?></p>\s*<p>(<em>Figure \d+\..*?)</p>',
         re.S,
     )
 
@@ -186,7 +198,7 @@ def embed_images_as_base64(html: str) -> str:
         return (
             f'<div class="{cls}">'
             f'<img alt="{alt}" src="data:image/png;base64,{b64}" />'
-            f'<p class="fig-caption"><em>{cap}</em></p>'
+            f'<p class="fig-caption">{cap}</p>'
             f'</div>'
         )
 
@@ -212,9 +224,16 @@ def main() -> int:
         extensions=["tables", "fenced_code", "sane_lists", "smarty"],
     )
     html_body = embed_images_as_base64(html_body)
-    # Wrap Section 6 References list for crisp compact bibliography typography
+    # Prevent orphan table titles separated from their tables across page breaks
     html_body = re.sub(
-        r'(<h2[^>]*>6\. References</h2>\s*<ol>.*</ol>)',
+        r'<p>(<strong>Table \d+\..*?</strong>)</p>',
+        r'<p class="table-title">\1</p>',
+        html_body,
+        flags=re.S,
+    )
+    # Wrap References list for crisp compact bibliography typography
+    html_body = re.sub(
+        r'(<h2[^>]*>\d+\.\s*References</h2>\s*<ol>.*</ol>)',
         r'<div class="refs">\1</div>',
         html_body,
         flags=re.S,

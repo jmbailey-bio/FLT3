@@ -103,6 +103,35 @@ def load_ensembl_flt3() -> dict[str, Any]:
 
 
 def load_opentargets_flt3() -> pd.DataFrame:
+    if not OT_JSON.exists() or OT_JSON.stat().st_size < 100:
+        query = {
+            "query": """
+            query Flt3DepMap($id: String!) {
+              target(ensemblId: $id) {
+                id
+                approvedSymbol
+                depMapEssentiality {
+                  tissueName
+                  screens {
+                    depmapId
+                    cellLineName
+                    diseaseFromSource
+                    geneEffect
+                    expression
+                  }
+                }
+              }
+            }
+            """,
+            "variables": {"id": "ENSG00000122025"},
+        }
+        req = urllib.request.Request(
+            "https://api.platform.opentargets.org/api/v4/graphql",
+            data=json.dumps(query).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "FLT3-Translational-Study/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            OT_JSON.write_bytes(resp.read())
     raw = json.loads(OT_JSON.read_text(encoding="utf-8"))
     dep_obj = raw.get("data", {}).get("target", {}).get("depMapEssentiality", {})
     dep_entries = dep_obj.get("rows", []) if isinstance(dep_obj, dict) else dep_obj
@@ -301,17 +330,21 @@ def main() -> None:
         ["Acute Myeloid Leukemia", "B-Lymphoblastic Leukemia/Lymphoma"]
     )
 
-    # Note: PL-21 is known in literature (PMID: 10910935 / Cellosaurus CVCL_2161) to harbor a long FLT3-ITD
-    # often missed by short-read WES; flag explicitly if present while keeping raw WES call transparent.
+    # Classify every model using DepMap 24Q4 OncoTree metadata, falling back to Open Targets
+    # disease/tissue for OT-only models absent from 24Q4 Model.csv (e.g., ACH-003590 B-ALL).
     def assign_stratum(r: pd.Series) -> str:
-        lin = str(r.get("OncotreeLineage", ""))
-        dis = str(r.get("OncotreePrimaryDisease", ""))
+        lin = str(r.get("OncotreeLineage", "")) if pd.notna(r.get("OncotreeLineage")) else ""
+        dis = str(r.get("OncotreePrimaryDisease", "")) if pd.notna(r.get("OncotreePrimaryDisease")) else ""
+        ot_dis = str(r.get("OT_Disease", "")) if pd.notna(r.get("OT_Disease")) else ""
+        ot_tis = str(r.get("OT_Tissue", "")) if pd.notna(r.get("OT_Tissue")) else ""
         mc = r["FLT3_MutClass"]
         kmt = bool(r["Is_KMT2A_r"])
         ras = bool(r["Has_RAS_PTPN11"])
         if dis in {"Acute Myeloid Leukemia", "B-Lymphoblastic Leukemia/Lymphoma"}:
             if mc in {"FLT3-ITD", "FLT3-TKD", "FLT3-JM-SNV"}:
                 return f"Heme_{mc}"
+            if mc == "FLT3-Other-SNV":
+                return "Heme_FLT3_Other_SNV"
             if kmt:
                 return "Heme_WT_FLT3_KMT2A-r"
             if ras:
@@ -319,6 +352,10 @@ def main() -> None:
             return "Heme_WT_FLT3_Other"
         if lin in {"Myeloid", "Lymphoid"}:
             return "Other_Hematologic"
+        if not dis and not lin:
+            ot_joined = f"{ot_dis} {ot_tis}".lower()
+            if any(k in ot_joined for k in ["leukemia", "leukaemia", "lymphoma", "myeloma", "myeloid", "lymphoid", "blood"]):
+                return "Other_Hematologic"
         return "Solid_Tumor"
 
     master["Biomarker_Stratum"] = master.apply(assign_stratum, axis=1)
@@ -368,6 +405,7 @@ def main() -> None:
         "Heme_WT_FLT3_KMT2A-r",
         "Heme_WT_FLT3_RAS_PTPN11",
         "Heme_WT_FLT3_Other",
+        "Heme_FLT3_Other_SNV",
         "Other_Hematologic",
         "Solid_Tumor",
     ]
@@ -380,7 +418,8 @@ def main() -> None:
         dsub = donor_dep24[donor_dep24["Biomarker_Stratum"] == st]
         vals = sub["GE_FLT3"].values
         dvals = dsub["GE_FLT3"].values
-        ot_vals = master.loc[master["Biomarker_Stratum"] == st, "FLT3_OT_26_12"].dropna().values
+        ot_matched = sub["FLT3_OT_26_12"].dropna().values
+        ot_all = master.loc[master["Biomarker_Stratum"] == st, "FLT3_OT_26_12"].dropna().values
         exp_vals = sub["EXP_FLT3"].dropna().values
         if st != "Solid_Tumor" and len(vals) >= 1:
             _, p_mwu = mannwhitneyu(vals, solid_vals, alternative="less")
@@ -394,13 +433,17 @@ def main() -> None:
                 "Biomarker_Stratum": st,
                 "N_Models_24Q4": int(len(sub)),
                 "N_Unique_Donors_24Q4": int(len(dsub)),
-                "N_Models_OT_26_12": int(len(ot_vals)),
+                "N_Models_OT_Matched": int(len(ot_matched)),
+                "N_Models_OT_All": int(len(ot_all)),
                 "Median_GE_24Q4": round(float(np.median(vals)), 4) if len(vals) else np.nan,
+                "Median_GE_24Q4_Donors": round(float(np.median(dvals)), 4) if len(dvals) else np.nan,
                 "Mean_GE_24Q4": round(float(np.mean(vals)), 4) if len(vals) else np.nan,
                 "Min_GE_24Q4": round(float(np.min(vals)), 4) if len(vals) else np.nan,
                 "N_Essential_lt_neg05_24Q4": int(np.sum(vals < -0.5)),
-                "N_Essential_lt_neg05_OT": int(np.sum(ot_vals < -0.5)),
-                "Median_OT_26_12": round(float(np.median(ot_vals)), 4) if len(ot_vals) else np.nan,
+                "N_Essential_lt_neg05_OT_Matched": int(np.sum(ot_matched < -0.5)),
+                "N_Essential_lt_neg05_OT_All": int(np.sum(ot_all < -0.5)),
+                "Median_OT_26_12": round(float(np.median(ot_matched)), 4) if len(ot_matched) else np.nan,
+                "Median_OT_26_12_All": round(float(np.median(ot_all)), 4) if len(ot_all) else np.nan,
                 "Median_FLT3_Log2TPM": round(float(np.median(exp_vals)), 4) if len(exp_vals) else np.nan,
                 "MWU_p_vs_Solid_Models": p_mwu,
                 "Cliffs_Delta_Models": round(cd, 4) if pd.notna(cd) else np.nan,
@@ -409,7 +452,7 @@ def main() -> None:
             }
         )
 
-    # Combined FLT3-mutant (ITD + TKD + JM-SNV) vs WT-FLT3 KMT2A-r vs non-KMT2A WT AML/B-ALL
+    # Combined FLT3-mutant (ITD + TKD + JM-SNV) vs all KMT2A-r vs non-KMT2A strictly WT AML/B-ALL
     for label, mask in [
         ("ALL_FLT3_Activating_Mutant", dep24["FLT3_MutClass"].isin(["FLT3-ITD", "FLT3-TKD", "FLT3-JM-SNV"]) & dep24["Is_Heme_AML_BALL"]),
         ("ALL_KMT2A_Rearranged_AML_BALL", dep24["Is_KMT2A_r"] & dep24["Is_Heme_AML_BALL"]),
@@ -419,7 +462,7 @@ def main() -> None:
         dsub = sub.groupby("DonorKey", as_index=False).agg(GE_FLT3=("GE_FLT3", "mean"), EXP_FLT3=("EXP_FLT3", "mean"))
         vals = sub["GE_FLT3"].values
         dvals = dsub["GE_FLT3"].values
-        ot_sub = master.loc[master["ModelID"].isin(sub["ModelID"]), "FLT3_OT_26_12"].dropna().values
+        ot_matched = sub["FLT3_OT_26_12"].dropna().values
         _, p_mwu = mannwhitneyu(vals, solid_vals, alternative="less")
         _, p_mwu_d = mannwhitneyu(dvals, solid_donor_vals, alternative="less")
         stratum_rows.append(
@@ -427,13 +470,17 @@ def main() -> None:
                 "Biomarker_Stratum": label,
                 "N_Models_24Q4": int(len(sub)),
                 "N_Unique_Donors_24Q4": int(len(dsub)),
-                "N_Models_OT_26_12": int(len(ot_sub)),
+                "N_Models_OT_Matched": int(len(ot_matched)),
+                "N_Models_OT_All": int(len(ot_matched)),
                 "Median_GE_24Q4": round(float(np.median(vals)), 4),
+                "Median_GE_24Q4_Donors": round(float(np.median(dvals)), 4),
                 "Mean_GE_24Q4": round(float(np.mean(vals)), 4),
                 "Min_GE_24Q4": round(float(np.min(vals)), 4),
                 "N_Essential_lt_neg05_24Q4": int(np.sum(vals < -0.5)),
-                "N_Essential_lt_neg05_OT": int(np.sum(ot_sub < -0.5)),
-                "Median_OT_26_12": round(float(np.median(ot_sub)), 4) if len(ot_sub) else np.nan,
+                "N_Essential_lt_neg05_OT_Matched": int(np.sum(ot_matched < -0.5)),
+                "N_Essential_lt_neg05_OT_All": int(np.sum(ot_matched < -0.5)),
+                "Median_OT_26_12": round(float(np.median(ot_matched)), 4) if len(ot_matched) else np.nan,
+                "Median_OT_26_12_All": round(float(np.median(ot_matched)), 4) if len(ot_matched) else np.nan,
                 "Median_FLT3_Log2TPM": round(float(np.median(sub["EXP_FLT3"].dropna())), 4),
                 "MWU_p_vs_Solid_Models": p_mwu,
                 "Cliffs_Delta_Models": round(cliffs_delta(vals, solid_vals), 4),
@@ -506,9 +553,25 @@ def main() -> None:
     codep_df.loc[non_self, "Diff_BH_FDR"] = multipletests(codep_df.loc[non_self, "MWU_p_Dep8_vs_Indep"], method="fdr_bh")[1]
     codep_df.to_csv(BASE_DIR / "depmap_flt3_codependencies.csv", index=False)
 
-    # 4. E3 ligase paired Wilcoxon CRBN vs VHL vs MDM2 in FLT3-dependent (n=8) & all AML/B-ALL (n=41)
+    # 4. E3 ligase paired Wilcoxon CRBN vs VHL vs MDM2 (model-level + donor-deduplicated n=6 sensitivity)
+    flt3_dep8_donors = (
+        flt3_dep8.groupby("DonorKey", as_index=False)
+        .agg(
+            GE_CRBN=("GE_CRBN", "mean"),
+            GE_VHL=("GE_VHL", "mean"),
+            GE_MDM2=("GE_MDM2", "mean"),
+            EXP_CRBN=("EXP_CRBN", "mean"),
+            EXP_VHL=("EXP_VHL", "mean"),
+            EXP_MDM2=("EXP_MDM2", "mean"),
+        )
+    )
     e3_rows = []
-    for cohort_name, df_sub in [("FLT3_Dependent_Heme_n8", flt3_dep8), ("All_AML_BALL_n41", heme24), ("PanCancer_n1178", dep24)]:
+    for cohort_name, df_sub in [
+        ("FLT3_Dependent_Heme_n8", flt3_dep8),
+        ("FLT3_Dependent_Heme_Donors_n6", flt3_dep8_donors),
+        ("All_AML_BALL_n41", heme24),
+        ("PanCancer_n1178", dep24),
+    ]:
         for a, b in [("CRBN", "VHL"), ("CRBN", "MDM2"), ("VHL", "MDM2")]:
             pair_ge = df_sub.dropna(subset=[f"GE_{a}", f"GE_{b}"])
             _, p_ge = wilcoxon(pair_ge[f"GE_{a}"], pair_ge[f"GE_{b}"])
@@ -531,7 +594,12 @@ def main() -> None:
             )
     pd.DataFrame(e3_rows).to_csv(BASE_DIR / "depmap_flt3_e3_asymmetry.csv", index=False)
 
-    # 5. FLT3 mRNA expression correlation audit across strata
+    # 5. FLT3 mRNA expression correlation audit across strata (including donor-deduplicated WT KMT2A-r n=7)
+    wt_kmt2a_donors = (
+        heme24[(heme24["FLT3_MutClass"] == "WT") & (heme24["Is_KMT2A_r"])]
+        .groupby("DonorKey", as_index=False)
+        .agg(GE_FLT3=("GE_FLT3", "mean"), EXP_FLT3=("EXP_FLT3", "mean"))
+    )
     expr_rows = []
     for label, df_sub in [
         ("All_DepMap_24Q4", dep24),
@@ -539,6 +607,7 @@ def main() -> None:
         ("AML_and_BALL_All", heme24),
         ("WT_FLT3_AML_and_BALL", heme24[heme24["FLT3_MutClass"] == "WT"]),
         ("WT_FLT3_KMT2A_r_AML_BALL", heme24[(heme24["FLT3_MutClass"] == "WT") & (heme24["Is_KMT2A_r"])]),
+        ("WT_FLT3_KMT2A_r_AML_BALL_Donors", wt_kmt2a_donors),
         ("KMT2A_r_All_AML_BALL", heme24[heme24["Is_KMT2A_r"]]),
         ("Solid_Tumors", dep24[dep24["Biomarker_Stratum"] == "Solid_Tumor"]),
     ]:
@@ -592,27 +661,35 @@ def main() -> None:
     for lib_name, fname in [("Avana", "AvanaGuideMap.csv"), ("KY", "KYGuideMap.csv"), ("Humagne", "HumagneGuideMap.csv")]:
         gdf = pd.read_csv(CACHE_DIR / fname)
         sub = gdf[gdf["Gene"].fillna("").str.startswith("FLT3 ")].copy()
-        for r in sub.itertuples():
-            aln = str(r.GenomeAlignment)
-            parts = aln.split("_")
-            chrom = parts[0] if len(parts) >= 2 else ""
-            pos = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
-            strand = parts[2] if len(parts) >= 3 else ""
-            enum, dom = map_pos_to_exon(pos) if pos > 0 else (None, "Unmapped")
-            sgrna_rows.append(
-                {
-                    "Library": lib_name,
-                    "sgRNA": r.sgRNA,
-                    "GenomeAlignment": aln,
-                    "Chromosome": chrom,
-                    "GRCh38_Pos": pos,
-                    "Cut_Strand": strand,
-                    "Canonical_Exon_ENST00000241453": enum,
-                    "Protein_Domain": dom,
-                    "UsedByChronos": bool(r.UsedByChronos),
-                    "Targets_ITD_Exon14_15": enum in (14, 15),
-                }
-            )
+        has_pair = ("sgRNA2" in sub.columns) and ("GenomeAlignment2" in sub.columns)
+        for idx_r, r in enumerate(sub.itertuples(), 1):
+            reagent_id = f"{lib_name}_{getattr(r, 'Set', idx_r)}"
+            slots = [(1, r.sgRNA, r.GenomeAlignment)]
+            if has_pair and pd.notna(getattr(r, "sgRNA2", None)) and pd.notna(getattr(r, "GenomeAlignment2", None)):
+                slots.append((2, r.sgRNA2, r.GenomeAlignment2))
+            for slot_num, seq, aln_raw in slots:
+                aln = str(aln_raw)
+                parts = aln.split("_")
+                chrom = parts[0] if len(parts) >= 2 else ""
+                pos = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+                strand = parts[2] if len(parts) >= 3 else ""
+                enum, dom = map_pos_to_exon(pos) if pos > 0 else (None, "Unmapped")
+                sgrna_rows.append(
+                    {
+                        "Library": lib_name,
+                        "Reagent_ID": reagent_id,
+                        "Guide_Slot": slot_num,
+                        "sgRNA": seq,
+                        "GenomeAlignment": aln,
+                        "Chromosome": chrom,
+                        "GRCh38_Pos": pos,
+                        "Cut_Strand": strand,
+                        "Canonical_Exon_ENST00000241453": enum,
+                        "Protein_Domain": dom,
+                        "UsedByChronos": bool(r.UsedByChronos),
+                        "Targets_ITD_Exon14_15": enum in (14, 15),
+                    }
+                )
     sgrna_df = pd.DataFrame(sgrna_rows)
     sgrna_df.to_csv(BASE_DIR / "depmap_flt3_sgrna_audit.csv", index=False)
 

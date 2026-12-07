@@ -102,17 +102,21 @@ def load_gene_annotations() -> tuple[dict[int, str], dict[str, str]]:
     return entrez_to_sym, ensg_to_sym
 
 
-def load_ncbi_counts(fname: str, entrez_to_sym: dict[int, str]) -> pd.DataFrame:
+def load_ncbi_counts(fname: str, entrez_to_sym: dict[int, str]) -> tuple[pd.DataFrame, pd.Series]:
     df = pd.read_csv(CACHE_DIR / fname, sep="\t")
+    sample_cols = [c for c in df.columns if c != "GeneID"]
+    for c in sample_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+    # Full raw library sizes across ALL matrix rows PRIOR to symbol mapping or gene filtering
+    raw_lib_sizes = df[sample_cols].sum(axis=0).astype(float)
     df["Symbol"] = df["GeneID"].map(entrez_to_sym)
     df = df.dropna(subset=["Symbol"])
-    sample_cols = [c for c in df.columns if c not in ("GeneID", "Symbol")]
     # Sum counts if duplicate GeneIDs map to same symbol
     mat = df.groupby("Symbol", as_index=True)[sample_cols].sum()
-    return mat
+    return mat, raw_lib_sizes
 
 
-def load_ensg_counts(fname: str, ensg_to_sym: dict[str, str], sep: str = ",", utf16: bool = False) -> pd.DataFrame:
+def load_ensg_counts(fname: str, ensg_to_sym: dict[str, str], sep: str = ",", utf16: bool = False) -> tuple[pd.DataFrame, pd.Series]:
     p = CACHE_DIR / fname
     if utf16:
         raw = gzip.decompress(p.read_bytes()).decode("utf-16", errors="replace")
@@ -121,27 +125,31 @@ def load_ensg_counts(fname: str, ensg_to_sym: dict[str, str], sep: str = ",", ut
     else:
         df = pd.read_csv(p, sep=sep)
     id_col = df.columns[0]
+    sample_cols = [c for c in df.columns if c != id_col]
+    for c in sample_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+    # Full raw library sizes across ALL matrix rows (including unmapped/non-coding IDs) PRIOR to mapping
+    raw_lib_sizes = df[sample_cols].sum(axis=0).astype(float)
     df["ENSG"] = df[id_col].astype(str).str.strip().str.split(".").str[0]
     df["Symbol"] = df["ENSG"].map(ensg_to_sym)
     df = df.dropna(subset=["Symbol"])
-    sample_cols = [c for c in df.columns if c not in (id_col, "ENSG", "Symbol")]
-    for c in sample_cols:
-        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
     mat = df.groupby("Symbol", as_index=True)[sample_cols].sum()
-    return mat
+    return mat, raw_lib_sizes
 
 
 def run_de(
     counts: pd.DataFrame,
+    raw_lib_sizes: pd.Series,
     case_cols: list[str],
     ctrl_cols: list[str],
     contrast_id: str,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Full-library CPM -> log2(CPM+1) BEFORE gene filtering; Welch's t-test + BH-FDR."""
+    """Full-library CPM (using ALL raw reads before annotation/mapping) -> log2(CPM+1);
+    Welch's t-test + BH-FDR with unrounded float thresholding."""
     use_cols = ctrl_cols + case_cols
     sub = counts[use_cols].copy().astype(float)
-    # Full-library size across ALL genes prior to any filtering
-    lib_sizes = sub.sum(axis=0).replace(0, np.nan)
+    # Full-library size across ALL raw matrix rows prior to mapping or filtering
+    lib_sizes = raw_lib_sizes.loc[use_cols].replace(0, np.nan)
     cpm = sub.div(lib_sizes, axis=1) * 1e6
     log2cpm = np.log2(cpm + 1.0)
 
@@ -161,6 +169,13 @@ def run_de(
     pval = np.where(np.isnan(pval), 1.0, pval)
     _, qval, _, _ = multipletests(pval, method="fdr_bh")
 
+    # Strict DEG counts computed strictly on unrounded floats
+    abs_fc = np.abs(log2fc)
+    n_sig_05 = int(((qval < 0.05) & (abs_fc >= 1.0)).sum())
+    n_sig_up = int(((qval < 0.05) & (log2fc >= 1.0)).sum())
+    n_sig_dn = int(((qval < 0.05) & (log2fc <= -1.0)).sum())
+    n_nom_1 = int(((pval < 0.05) & (abs_fc >= 1.0)).sum())
+
     de = pd.DataFrame(
         {
             "Contrast": contrast_id,
@@ -168,15 +183,12 @@ def run_de(
             "Mean_Log2CPM_Ctrl": [clean_zero(v) for v in mean_ctrl],
             "Mean_Log2CPM_Case": [clean_zero(v) for v in mean_case],
             "Log2FC": [clean_zero(v) for v in log2fc],
+            "Log2FC_Raw": log2fc,
             "Welch_t": [clean_zero(v) for v in np.where(np.isnan(tstat), 0.0, tstat)],
             "P_Value": pval,
             "BH_FDR": qval,
         }
     )
-    n_sig_05 = int(((de["BH_FDR"] < 0.05) & (de["Log2FC"].abs() >= 1.0)).sum())
-    n_sig_up = int(((de["BH_FDR"] < 0.05) & (de["Log2FC"] >= 1.0)).sum())
-    n_sig_dn = int(((de["BH_FDR"] < 0.05) & (de["Log2FC"] <= -1.0)).sum())
-    n_nom_1 = int(((de["P_Value"] < 0.05) & (de["Log2FC"].abs() >= 1.0)).sum())
     meta = {
         "Contrast": contrast_id,
         "N_Total_Genes_Mapped": int(len(counts)),
@@ -274,21 +286,22 @@ def calibrate_run(
     # Overlap with expressed genes
     expr_set = set(de_map.index)
     overlap = [g for g in gene_signs if g in expr_set]
-    # Significant DEGs (BH_FDR < 0.05 & |Log2FC| >= 0.5)
-    sig_mask = (de_map["BH_FDR"] < 0.05) & (de_map["Log2FC"].abs() >= 0.5)
+    fc_col = "Log2FC_Raw" if "Log2FC_Raw" in de_map.columns else "Log2FC"
+    # Significant DEGs (BH_FDR < 0.05 & unrounded |Log2FC| >= 0.5)
+    sig_mask = (de_map["BH_FDR"] < 0.05) & (de_map[fc_col].abs() >= 0.5)
     sig_genes = set(de_map.index[sig_mask])
     sig_overlap = [g for g in overlap if g in sig_genes]
 
     # Directional concordance on ALL expressed overlapping genes
     conc_all = sum(
-        1 for g in overlap if (gene_signs[g] > 0 and de_map.at[g, "Log2FC"] > 0) or (gene_signs[g] < 0 and de_map.at[g, "Log2FC"] < 0)
+        1 for g in overlap if (gene_signs[g] > 0 and de_map.at[g, fc_col] > 0) or (gene_signs[g] < 0 and de_map.at[g, fc_col] < 0)
     )
     pct_all = 100.0 * conc_all / len(overlap) if overlap else np.nan
     p_binom_all = float(binomtest(conc_all, len(overlap), 0.5).pvalue) if overlap else np.nan
 
     # Directional concordance on SIGNIFICANT DEGs (FDR < 0.05, |Log2FC| >= 0.5)
     conc_sig = sum(
-        1 for g in sig_overlap if (gene_signs[g] > 0 and de_map.at[g, "Log2FC"] > 0) or (gene_signs[g] < 0 and de_map.at[g, "Log2FC"] < 0)
+        1 for g in sig_overlap if (gene_signs[g] > 0 and de_map.at[g, fc_col] > 0) or (gene_signs[g] < 0 and de_map.at[g, fc_col] < 0)
     )
     pct_sig = 100.0 * conc_sig / len(sig_overlap) if sig_overlap else np.nan
     p_binom_sig = float(binomtest(conc_sig, len(sig_overlap), 0.5).pvalue) if sig_overlap else np.nan
@@ -302,9 +315,9 @@ def calibrate_run(
 
     # Same-sign down concordance specifically (key for FLT3i suppression of STAT5/MYC/MCL1/CCND2)
     dn_sig_ov = [g for g in sig_overlap if gene_signs[g] < 0]
-    dn_sig_conc = sum(1 for g in dn_sig_ov if de_map.at[g, "Log2FC"] < 0)
+    dn_sig_conc = sum(1 for g in dn_sig_ov if de_map.at[g, fc_col] < 0)
     up_sig_ov = [g for g in sig_overlap if gene_signs[g] > 0]
-    up_sig_conc = sum(1 for g in up_sig_ov if de_map.at[g, "Log2FC"] > 0)
+    up_sig_conc = sum(1 for g in up_sig_ov if de_map.at[g, fc_col] > 0)
 
     return {
         "CellGemma_Run": run_name,
@@ -331,12 +344,12 @@ def main() -> None:
 
     entrez_to_sym, ensg_to_sym = load_gene_annotations()
 
-    m149049 = load_ncbi_counts("GSE149049_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
-    m163930 = load_ncbi_counts("GSE163930_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
-    m202229 = load_ncbi_counts("GSE202229_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
-    m185519 = load_ncbi_counts("GSE185519_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
-    m246783 = load_ensg_counts("GSE246783_count_matrix_adult.csv.gz", ensg_to_sym, sep=",", utf16=False)
-    m337051 = load_ensg_counts("GSE337051_Raw_counts_All.txt.gz", ensg_to_sym, sep="\t", utf16=True)
+    m149049, lib149049 = load_ncbi_counts("GSE149049_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
+    m163930, lib163930 = load_ncbi_counts("GSE163930_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
+    m202229, lib202229 = load_ncbi_counts("GSE202229_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
+    m185519, lib185519 = load_ncbi_counts("GSE185519_raw_counts_GRCh38.p13_NCBI.tsv.gz", entrez_to_sym)
+    m246783, lib246783 = load_ensg_counts("GSE246783_count_matrix_adult.csv.gz", ensg_to_sym, sep=",", utf16=False)
+    m337051, lib337051 = load_ensg_counts("GSE337051_Raw_counts_All.txt.gz", ensg_to_sym, sep="\t", utf16=True)
 
     contrasts_spec = [
         (
@@ -345,7 +358,7 @@ def main() -> None:
             "33331926",
             "MOLM-13 (FLT3-ITD, KMT2A::MLLT3)",
             "Acute Type I gilteritinib vs DMSO",
-            m149049,
+            m149049, lib149049,
             ["GSM4489136", "GSM4489137", "GSM4489138"],
             ["GSM4489133", "GSM4489134", "GSM4489135"],
         ),
@@ -355,7 +368,7 @@ def main() -> None:
             "33331926",
             "MOLM-13 (FLT3-ITD, KMT2A::MLLT3)",
             "Gilteritinib + Menin-MLL1i (MI-3454) vs DMSO",
-            m149049,
+            m149049, lib149049,
             ["GSM4489142", "GSM4489143", "GSM4489144"],
             ["GSM4489133", "GSM4489134", "GSM4489135"],
         ),
@@ -365,7 +378,7 @@ def main() -> None:
             "36112677",
             "MOLM-13 (FLT3-ITD, KMT2A::MLLT3)",
             "Independent 48h acute gilteritinib (shScr) vs DMSO",
-            m185519,
+            m185519, lib185519,
             ["GSM5617458", "GSM5617459", "GSM5617460"],
             ["GSM5617455", "GSM5617456", "GSM5617457"],
         ),
@@ -375,7 +388,7 @@ def main() -> None:
             "33436370",
             "MV4-11 (FLT3-ITD, KMT2A::AFF1)",
             "Acute Type II quizartinib (AC220 5 nM, 24h) vs DMSO",
-            m163930,
+            m163930, lib163930,
             ["GSM4990809", "GSM4990810", "GSM4990811"],
             ["GSM4990806", "GSM4990807", "GSM4990808"],
         ),
@@ -385,7 +398,7 @@ def main() -> None:
             "33436370",
             "OCI-AML3 (WT-FLT3, NRAS Q61L neg control)",
             "Negative control: AC220 5 nM (24h) in WT-FLT3 AML",
-            m163930,
+            m163930, lib163930,
             ["GSM4990815", "GSM4990816", "GSM4990817"],
             ["GSM4990812", "GSM4990813", "GSM4990814"],
         ),
@@ -395,7 +408,7 @@ def main() -> None:
             "36259537",
             "MOLM-13 (FLT3-ITD, KMT2A::MLLT3)",
             "Acute Type II quizartinib (AC220 3 nM, RPMI) vs DMSO",
-            m202229,
+            m202229, lib202229,
             ["GSM6106739", "GSM6106740", "GSM6106741"],
             ["GSM6106742", "GSM6106743", "GSM6106744"],
         ),
@@ -405,7 +418,7 @@ def main() -> None:
             "36259537",
             "MOLM-13 (FLT3-ITD, bone-marrow stromal CM)",
             "Microenvironmental rescue: AC220 + hBMSC-CM vs AC220 + RPMI",
-            m202229,
+            m202229, lib202229,
             ["GSM6106733", "GSM6106734", "GSM6106735"],
             ["GSM6106739", "GSM6106740", "GSM6106741"],
         ),
@@ -415,7 +428,7 @@ def main() -> None:
             "38890447",
             "Primary human adult NUP98-HOXA9 AML PDX",
             "Primary AML PDX gilteritinib vs DMSO",
-            m246783,
+            m246783, lib246783,
             ["Gilt_1", "Gilt_2", "Gilt_3"],
             ["DMSO_1", "DMSO_2", "DMSO_3"],
         ),
@@ -425,7 +438,7 @@ def main() -> None:
             "38890447",
             "Primary human adult NUP98-HOXA9 AML PDX",
             "Primary AML PDX gilteritinib + MI-3454 vs DMSO",
-            m246783,
+            m246783, lib246783,
             ["MI3454_Gilt_1", "MI3454_Gilt_2", "MI3454_Gilt_3"],
             ["DMSO_1", "DMSO_2", "DMSO_3"],
         ),
@@ -435,7 +448,7 @@ def main() -> None:
             "Preprint/GEO-2026",
             "MOLM-13-R vs MOLM-13 Parental (FLT3-ITD)",
             "Acquired gilteritinib resistance vs parental",
-            m337051,
+            m337051, lib337051,
             ["Molm13-R-1", "Molm13-R-2", "Molm13-R-3"],
             ["Molm13-1", "Molm13-2", "Molm13-3"],
         ),
@@ -445,15 +458,15 @@ def main() -> None:
     sentinel_rows = []
     de_tables: dict[str, pd.DataFrame] = {}
 
-    for cid, gse, pmid, model_desc, comp_desc, mat, ccols, rcols in contrasts_spec:
-        de_df, meta = run_de(mat, ccols, rcols, cid)
+    for cid, gse, pmid, model_desc, comp_desc, mat, lib_s, ccols, rcols in contrasts_spec:
+        de_df, meta = run_de(mat, lib_s, ccols, rcols, cid)
         meta["GSE"] = gse
         meta["PMID"] = pmid
         meta["Model"] = model_desc
         meta["Comparison"] = comp_desc
         meta_rows.append(meta)
         de_tables[cid] = de_df
-        sub_sent = de_df[de_df["Gene"].isin(SENTINEL_GENES)].copy()
+        sub_sent = de_df[de_df["Gene"].isin(SENTINEL_GENES)].drop(columns=["Log2FC_Raw"]).copy()
         sub_sent["GSE"] = gse
         sentinel_rows.append(sub_sent)
 

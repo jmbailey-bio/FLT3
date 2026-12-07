@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this study, code, or empirical tables, please cite it as below."
 type: software
-title: "KMT2A-Coupled Genetic Dependency, Multi-Cohort Transcriptomic Calibration, AML-Stratified Pharmacovigilance, and 3D Exit-Vector PROTAC Design for Human FLT3"
+title: "Functional Genomics, Transcriptomic Calibration, AML-Stratified Pharmacovigilance, and 3D Exit-Vector PROTAC Design for Human FLT3"
 authors:
   - family-names: "Bailey"
     given-names: "Jacob M."
