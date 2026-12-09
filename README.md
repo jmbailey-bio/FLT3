@@ -2,7 +2,7 @@
 
 Not yet passed internal AI review.
 
-[![Verified Reproducible](https://github.com/jmbailey-bio/FLT3/actions/workflows/verify.yml/badge.svg)](https://github.com/jmbailey-bio/FLT3/actions/workflows/verify.yml)
+[![Source and artifact checks](https://github.com/jmbailey-bio/FLT3/actions/workflows/verify.yml/badge.svg)](https://github.com/jmbailey-bio/FLT3/actions/workflows/verify.yml)
 
 **Author:** Jacob M. Bailey (Independent Researcher) · ORCID: [0009-0000-6433-5772](https://orcid.org/0009-0000-6433-5772)  
 **Target:** Human *FLT3* (`ENSG00000122025`, UniProt `P36888`)  
